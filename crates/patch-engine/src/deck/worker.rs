@@ -969,6 +969,9 @@ impl Consumer {
         let want = sh.generation.load(Ordering::Acquire);
         let ready = sh.gen_frames.load(Ordering::Acquire);
         let gen_out = sh.gen_out.load(Ordering::Acquire);
+        // Once per cycle, not per frame: a stop scheduled while this cycle
+        // renders takes effect from the next one.
+        let stop_at = sh.scheduled_stop.load(Ordering::Acquire);
         let mut done = 0usize;
         let mut first: Option<(f64, f64)> = None;
         let mut next = sh.playhead();
@@ -1104,9 +1107,7 @@ impl Consumer {
                         *x = *x * g + o;
                     }
                 }
-                if self.graph_sample + (done + i) as u64
-                    >= sh.scheduled_stop.load(Ordering::Acquire)
-                {
+                if self.graph_sample + (done + i) as u64 >= stop_at {
                     frame = [0.0; 4];
                 }
                 let [ol, or, bl, br] = guard_frame(&mut self.peak_gain, self.peak_release, frame);

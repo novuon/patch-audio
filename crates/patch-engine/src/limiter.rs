@@ -153,13 +153,6 @@ impl Limiter {
             self.reduction = lowest;
             return;
         }
-        for (a, b) in l.iter().zip(r.iter()) {
-            self.silent = if quiet(*a, *b) {
-                self.silent.saturating_add(1)
-            } else {
-                0
-            };
-        }
         self.process_delayed(l, r);
     }
 
@@ -176,6 +169,13 @@ impl Limiter {
             self.dl[1][slot] = *b;
             // Sliding maximum of |x| over the window [n − L, n].
             let v = a.abs().max(b.abs());
+            // Digital silence in a row, counted on the input (this pass,
+            // not a second one over the block).
+            self.silent = if v < SILENCE {
+                self.silent.saturating_add(1)
+            } else {
+                0
+            };
             while self.q_len > 0 {
                 let back = wrap(self.q_head + self.q_len - 1, cap);
                 if self.q_val[back] <= v {

@@ -160,7 +160,18 @@ pub struct Delay {
     tone: [f32; 2],
     quiet: usize,
     rate: u32,
+    /// The repeat's darkening step at `rate` (0.45 at 48 kHz).
+    tone_step: f32,
+    /// Delay in use (frames; 0 before the first block), the one being
+    /// crossfaded to, and the frames of that crossfade still to go.
+    d: usize,
+    d_to: usize,
+    fade: usize,
 }
+
+/// A change of delay time crossfades the two read points over this long
+/// (s): a jump in the read point clicked while repeats were ringing.
+const DELAY_FADE_S: f32 = 0.020;
 
 impl Default for Delay {
     fn default() -> Self {
@@ -171,7 +182,21 @@ impl Default for Delay {
             tone: [0.0; 2],
             quiet: usize::MAX,
             rate: 48_000,
+            tone_step: 0.45,
+            d: 0,
+            d_to: 0,
+            fade: 0,
         }
+    }
+}
+
+/// The tape-tone one-pole's step: 0.45 per frame at 48 kHz, the same cutoff
+/// at any rate (a fixed step doubled it at 96 kHz).
+fn tone_step(rate: u32) -> f32 {
+    if rate == 48_000 {
+        0.45
+    } else {
+        1.0 - 0.55f32.powf(48_000.0 / rate.max(1) as f32)
     }
 }
 
@@ -184,19 +209,41 @@ impl Delay {
     /// In place: the send bus becomes the repeats. `ms` 1…2000, `feedback`
     /// 0…0.9.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32], ms: f32, feedback: f32, rate: u32) {
-        self.rate = rate;
+        if rate != self.rate {
+            self.rate = rate;
+            self.tone_step = tone_step(rate);
+        }
         let len = self.buf[0].len();
-        let d = ((ms.clamp(1.0, 2000.0) / 1000.0 * rate as f32) as usize).clamp(1, len - 1);
+        let want = ((ms.clamp(1.0, 2000.0) / 1000.0 * rate as f32) as usize).clamp(1, len - 1);
+        if self.d == 0 {
+            self.d = want;
+        }
+        let fade_len = ((DELAY_FADE_S * rate as f32) as usize).max(1);
+        let tone_step = self.tone_step;
         let fb = feedback.clamp(0.0, 0.9);
         let n = l.len().min(r.len());
         let mut loud = None;
+        // `pos − d` wrapped into the line: a compare, not a division.
+        let behind = |pos: usize, d: usize| if pos >= d { pos - d } else { pos + len - d };
         for i in 0..n {
-            let read = (self.pos + len - d) % len;
+            if self.fade == 0 && want != self.d {
+                self.d_to = want;
+                self.fade = fade_len;
+            }
+            let read = behind(self.pos, self.d);
+            // Crossfading to a new time: (read point, its weight).
+            let next = (self.fade > 0).then(|| {
+                let t = 1.0 - self.fade as f32 / fade_len as f32;
+                (behind(self.pos, self.d_to), t)
+            });
             let mut peak = 0.0f32;
             for (side, x) in [(0usize, &mut l[i]), (1, &mut r[i])] {
-                let y = self.buf[side][read];
+                let mut y = self.buf[side][read];
+                if let Some((at, t)) = next {
+                    y += (self.buf[side][at] - y) * t;
+                }
                 // Each repeat a little darker, like tape.
-                self.tone[side] += (y - self.tone[side]) * 0.45;
+                self.tone[side] += (y - self.tone[side]) * tone_step;
                 self.buf[side][self.pos] = *x + self.tone[side] * fb;
                 peak = peak.max(y.abs()).max(x.abs());
                 *x = y;
@@ -204,7 +251,13 @@ impl Delay {
             if peak > SILENT || self.tone[0].abs() > SILENT || self.tone[1].abs() > SILENT {
                 loud = Some(i);
             }
-            self.pos = (self.pos + 1) % len;
+            if self.fade > 0 {
+                self.fade -= 1;
+                if self.fade == 0 {
+                    self.d = self.d_to;
+                }
+            }
+            self.pos = if self.pos + 1 == len { 0 } else { self.pos + 1 };
         }
         self.quiet = match loud {
             Some(i) => n - 1 - i,
@@ -258,5 +311,42 @@ mod tests {
             rv.process(&mut a, &mut b, 0.5, 48_000);
         }
         assert!(rv.idle());
+    }
+
+    #[test]
+    fn a_new_delay_time_crossfades_instead_of_clicking() {
+        // A steady tone ringing in the repeats; the time changes mid-way.
+        let rate = 48_000u32;
+        let tone = |i: usize| (i as f32 * 440.0 * std::f32::consts::TAU / rate as f32).sin() * 0.5;
+        let mut d = Delay::default();
+        let mut worst = 0.0f32;
+        let mut prev = 0.0f32;
+        for block in 0..200 {
+            let mut l: Vec<f32> = (0..256).map(|i| tone(block * 256 + i)).collect();
+            let mut r = l.clone();
+            let ms = if block < 120 { 250.0 } else { 333.0 };
+            d.process(&mut l, &mut r, ms, 0.4, rate);
+            if block > 100 {
+                for &v in &l {
+                    worst = worst.max((v - prev).abs());
+                    prev = v;
+                }
+            } else {
+                prev = *l.last().unwrap();
+            }
+        }
+        // A 440 Hz tone at this level moves at most ~0.04 per frame (and the
+        // repeats add up to ~1.7×): a jump of the read point would be ~1.
+        assert!(worst < 0.15, "largest step {worst}");
+    }
+
+    #[test]
+    fn the_repeat_darkens_alike_at_any_rate() {
+        // The one-pole's cutoff: the step for one frame at 48 kHz equals two
+        // frames at 96 kHz.
+        let a = tone_step(48_000);
+        let b = tone_step(96_000);
+        assert!(((1.0 - b) * (1.0 - b) - (1.0 - a)).abs() < 1e-6);
+        assert_eq!(a, 0.45);
     }
 }

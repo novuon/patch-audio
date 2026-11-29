@@ -378,7 +378,8 @@ pub(super) fn op_set_option(s: &Shared, req: &Value) -> Result<Value, String> {
 /// The AI DJ's transition style and how much of each track plays:
 /// `{"op":"mix_style"}` reads it; `style` (plain, balanced, adventurous),
 /// each switch (`effect_exits`, `loops`, `accents`, `stem_led`,
-/// `bass_replace`, `prefer_stems`) and `play_percent` (20–100) change it.
+/// `bass_replace`, `prefer_stems`), `play_percent` (20–100) and
+/// `repeat_gap_min` (REPEATS: 30, 60, 120, 240, 0 = never in a set) change it.
 /// A change applies from the next transition: one prepared but not started
 /// is planned again; one already playing finishes as planned.
 pub(super) fn op_mix_style(s: &Shared, req: &Value) -> Result<Value, String> {
@@ -410,7 +411,22 @@ pub(super) fn op_mix_style(s: &Shared, req: &Value) -> Result<Value, String> {
         }
         // Only stem preparation changed: what a transition plays is the
         // same, so nothing is planned again.
-        let replan = changed && patch_core::mix_style::MixStyle { stem_prep: prep_before, ..style } != before;
+        // REPEATS only changes which track comes next: nothing planned again.
+        let replan = changed
+            && patch_core::mix_style::MixStyle {
+                stem_prep: prep_before,
+                repeat_gap_min: before.repeat_gap_min,
+                ..style
+            } != before;
+        if style.repeat_gap_min != before.repeat_gap_min {
+            let words = |m: u16| if m == 0 { "never in a set".to_string() } else { format!("after {m} min") };
+            ai_log(&format!(
+                "REPEATS {} → {} (from {})",
+                words(before.repeat_gap_min),
+                words(style.repeat_gap_min),
+                req["source"].as_str().unwrap_or("a request without a source")
+            ));
+        }
         if style.play_percent != plays_before {
             // PLAYS sets how long blends can be: its own line, and where
             // the change came from (2026-11-12: a night at 20 % read as a
@@ -515,7 +531,7 @@ pub(super) fn op_set_prep_stems(_s: &Shared, req: &Value) -> Result<Value, Strin
 
 pub(super) fn op_set_stop(s: &Shared, _req: &Value) -> Result<Value, String> {
         *s.fast_mode_request.lock().unwrap() = None;
-        drop_plan(s, "the set was stopped");
+        drop_plan_settled(s, "the set was stopped");
         let mut ses = s.session.lock().unwrap();
         if ses.set.on {
             crate::session::archive_set(&ses.set, Some(crate::session::now_s()));
@@ -526,7 +542,7 @@ pub(super) fn op_set_stop(s: &Shared, _req: &Value) -> Result<Value, String> {
         ses.save();
         drop(ses);
         *s.auto.lock().unwrap() = AutoState::default();
-        drop_plan(s, "the set was stopped");
+        drop_plan_settled(s, "the set was stopped");
         Ok(json!("stopped: the music plays on"))
 }
 
@@ -681,7 +697,7 @@ pub(super) fn op_ai_approve(s: &Shared, _req: &Value) -> Result<Value, String> {
 }
 
 pub(super) fn op_ai_cancel(s: &Shared, _req: &Value) -> Result<Value, String> {
-        drop_plan(s, "cancelled");
+        drop_plan_settled(s, "cancelled");
         *s.auto.lock().unwrap() = AutoState::default();
         let mut ses = s.session.lock().unwrap();
         if ses.ai_mode == patch_core::aivis::Mode::Act {

@@ -20,6 +20,7 @@ mod contextual;
 mod app_strips;
 mod held_strips;
 mod pactl;
+pub mod patchbay;
 mod pulse_writes;
 mod routes;
 pub mod sync;
@@ -132,6 +133,10 @@ pub struct PipeWireAudioProvider {
     adoption_primed: bool,
     /// Application strips in their places, a departed one held a while.
     held: held_strips::Held,
+    /// PipeWire MIDI patchbay (with `Midi/Bridge` split per ALSA client).
+    midi: MidiGraph,
+    /// User-managed virtual sinks and sources (`pv_*`).
+    virtuals: Vec<VirtualDevice>,
 }
 
 /// How long a renamed stream's name waits for the stream that replaces it.
@@ -158,6 +163,10 @@ struct GraphSnap {
     /// What the System sounds sink itself says: (volume dB, muted). The strip
     /// shows this, not a remembered value.
     system_sounds_live: Option<(f32, bool)>,
+    midi: MidiGraph,
+    virtuals: Vec<VirtualDevice>,
+    /// The patchbay was read with this snapshot (a Router was open).
+    patchbay: bool,
 }
 
 impl GraphSnap {
@@ -204,6 +213,12 @@ impl GraphSnap {
         let apps = patch_engine::client::call(&serde_json::json!({"op": "eq_apps"})).unwrap_or_default();
         let channel_sinks = sinks.iter().filter(|s| s.name.starts_with("patch.stream-") || s.name.starts_with("patch.app-"))
             .map(|s| (s.index, s.name.clone())).collect();
+        let patchbay = patchbay::WANTED.load(std::sync::atomic::Ordering::Relaxed);
+        let (midi, virtuals) = if patchbay {
+            patchbay::read_live().unwrap_or_default()
+        } else {
+            Default::default()
+        };
         GraphSnap {
             read_at,
             source_indexes: pw.source_indexes(),
@@ -222,6 +237,9 @@ impl GraphSnap {
             system_sounds_live,
             clock: pw.clock(),
             loopback_target: pw.bus_loopback_target(),
+            midi,
+            virtuals,
+            patchbay,
         }
     }
 
@@ -489,6 +507,8 @@ impl PipeWireAudioProvider {
             orphaned: HashMap::new(),
             adoption_primed: false,
             held: Default::default(),
+            midi: MidiGraph::default(),
+            virtuals: vec![],
         };
         if p.pw.sinks().iter().any(|s| s.name == SYSTEM_SOUNDS_SINK) {
             p.pw.set_sink_volume(SYSTEM_SOUNDS_SINK, system_sounds_gain_db);
@@ -762,6 +782,10 @@ impl PipeWireAudioProvider {
         self.app_labels = snap.app_labels;
         self.hidden_streams = snap.hidden_streams;
         self.channel_sinks = snap.channel_sinks;
+        if snap.patchbay {
+            self.midi = snap.midi;
+            self.virtuals = snap.virtuals;
+        }
         // A node caught before its volume is listed has no reading (NAN):
         // keep the last one for that node, or silence. Never 0 dB, which
         // slammed its strip's fader to the top for a frame.
@@ -910,7 +934,7 @@ impl PipeWireAudioProvider {
         }
         self.sync_taps();
         let sig = format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             self.sinks
                 .iter()
                 .map(|s| (s.index, &s.state, (s.volume_db * 10.0) as i32, s.mute))
@@ -929,6 +953,7 @@ impl PipeWireAudioProvider {
             self.professional,
             self.inputs.iter().map(|s| (&s.name, &s.channel_map)).collect::<Vec<_>>(),
             self.playback_ports, self.engine.output_ports, self.engine.cue_ports, self.engine.active_inputs,
+            self.midi, self.virtuals,
         );
         let changed = sig != self.signature;
         self.signature = sig;
@@ -1957,13 +1982,18 @@ impl AudioProvider for PipeWireAudioProvider {
     /// UI thread never waits for pactl here (that would hitch the meters).
     fn refresh(&mut self) -> bool {
         let snap = self.watch.lock().unwrap().take();
+        let first_read = patchbay::FIRST_READ.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && patchbay::read_live().map(|(midi, virtuals)| {
+                self.midi = midi;
+                self.virtuals = virtuals;
+            }).is_ok();
         let selected = contextual::professional_selected();
         let mode_changed = self.professional != selected;
         let applied = snap.is_some();
         let mut changed = match snap {
             Some(mut s) => { s.professional = selected; self.apply_graph(s) },
             None => false,
-        };
+        } || first_read;
         self.professional = selected;
         let now = Instant::now();
         if applied {
@@ -2880,6 +2910,74 @@ impl AudioProvider for PipeWireAudioProvider {
                 self.remember(stream.index, false);
             }
         }
+        self.refresh_graph();
+        Ok(())
+    }
+
+    fn edge_removable(&self, from: &str, to: &str) -> bool {
+        if !self.engine.live() {
+            return false;
+        }
+        (from == CUE && to != CUE_OFF)
+            || ((from == "aux1" || from == "aux2") && !AUX_OFF.contains(&to))
+            || ((from == DECK_A || from == DECK_B) && to == CUE)
+    }
+
+    fn disconnect(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if !self.edge_removable(from, to) {
+            return Err("this connection cannot be removed directly".into());
+        }
+        if from == CUE {
+            self.connect(CUE, CUE_OFF)
+        } else if from == "aux1" {
+            self.connect("aux1", AUX_OFF[0])
+        } else if from == "aux2" {
+            self.connect("aux2", AUX_OFF[1])
+        } else if (from == DECK_A || from == DECK_B) && to == CUE {
+            self.connect(from, DJ_MIXER)
+        } else {
+            Err("this connection cannot be removed directly".into())
+        }
+    }
+
+    fn midi_graph(&self) -> MidiGraph {
+        self.midi.clone()
+    }
+
+    fn connect_midi(&mut self, out_port: u64, in_port: u64) -> Result<(), String> {
+        patchbay::connect_midi_ports(out_port, in_port)?;
+        if let Ok((midi, virtuals)) = patchbay::read_live() {
+            self.midi = midi;
+            self.virtuals = virtuals;
+        }
+        Ok(())
+    }
+
+    fn disconnect_midi(&mut self, link_id: u64) -> Result<(), String> {
+        patchbay::disconnect_link(link_id)?;
+        if let Ok((midi, virtuals)) = patchbay::read_live() {
+            self.midi = midi;
+            self.virtuals = virtuals;
+        }
+        Ok(())
+    }
+
+    fn virtual_devices(&self) -> Vec<VirtualDevice> {
+        self.virtuals.clone()
+    }
+
+    fn create_virtual_device(
+        &mut self,
+        kind: VirtualKind,
+        label: Option<&str>,
+    ) -> Result<VirtualDevice, String> {
+        let dev = patchbay::create_virtual_device(kind, label)?;
+        self.refresh_graph();
+        Ok(dev)
+    }
+
+    fn destroy_virtual_device(&mut self, node_id: u64) -> Result<(), String> {
+        patchbay::destroy_virtual_device(node_id)?;
         self.refresh_graph();
         Ok(())
     }

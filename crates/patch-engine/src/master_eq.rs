@@ -4,9 +4,10 @@
 //! * Settings are published by the control thread through a seqlock; the
 //!   RT thread designs the filters (RBJ, `patch_dsp::filter`, f64) when the
 //!   settings or the graph rate change — about a microsecond for 8 bands.
-//! * Changes glide: the coefficients are interpolated across the cycle
-//!   they arrive in, so dragging a band never clicks or zippers; a band
-//!   switched off glides to unity before it stops being processed.
+//! * Changes glide: the coefficients are interpolated over 10 ms (it was
+//!   the cycle they arrived in: 0.7 ms at a 32-frame quantum, 21 ms at
+//!   1024), so dragging a band never clicks or zippers; a band switched
+//!   off glides to unity before it stops being processed.
 //! * The input gain (a correction's preamp) rides in the first band's
 //!   filter, its numerator scaled: no extra pass, and it glides with it.
 //! * Zero latency. Nothing to do (bypassed, or every band off or flat):
@@ -134,6 +135,11 @@ pub struct MasterEq {
     /// Transposed direct form II state per band, per side: (z1, z2).
     z: [[[f64; 2]; 2]; BANDS],
     gliding: bool,
+    /// Frames of the glide done (before this cycle) and its length; frames
+    /// run this cycle (the longest side), for `finish`.
+    glide_at: usize,
+    glide_len: usize,
+    ran: usize,
     /// Bands to run this cycle (from `prepare`).
     live: [usize; BANDS],
     n: usize,
@@ -154,6 +160,9 @@ impl Default for MasterEq {
             target: [UNITY; BANDS],
             z: [[[0.0; 2]; 2]; BANDS],
             gliding: false,
+            glide_at: 0,
+            glide_len: 1,
+            ran: 0,
             live: [0; BANDS],
             n: 0,
         }
@@ -170,6 +179,9 @@ impl MasterEq {
         self.target = [UNITY; BANDS];
         self.z = [[[0.0; 2]; 2]; BANDS];
         self.gliding = false;
+        self.glide_at = 0;
+        self.glide_len = 1;
+        self.ran = 0;
         self.live = [0; BANDS];
         self.n = 0;
     }
@@ -190,6 +202,14 @@ impl MasterEq {
         let rate = rate.max(8_000);
         let fresh = p.read(self.seen);
         if fresh.is_some() || rate != self.rate {
+            // A change during a glide starts the next one from where this
+            // one has got to.
+            if self.gliding {
+                let t = self.glide_t(0);
+                for i in 0..BANDS {
+                    self.cur[i] = lerp(&self.cur[i], &self.target[i], t);
+                }
+            }
             if let Some((g, bypass, gain, bands)) = fresh {
                 self.seen = g;
                 self.bypass = bypass;
@@ -210,6 +230,8 @@ impl MasterEq {
                 (c.b0, c.b1, c.b2) = (c.b0 * g, c.b1 * g, c.b2 * g);
             }
             self.gliding = self.cur != self.target;
+            self.glide_at = 0;
+            self.glide_len = ((rate as f64 * GLIDE_S) as usize).max(1);
         }
         // Bands in use: whatever is not unity now or where it is heading.
         self.n = 0;
@@ -228,20 +250,13 @@ impl MasterEq {
     /// glides: the coefficients are interpolated across this cycle.
     pub fn run_side(&mut self, side: usize, x: &mut [f32]) {
         let side = side.min(1);
+        self.ran = self.ran.max(x.len());
         if self.gliding {
-            let inv = 1.0 / x.len().max(1) as f64;
             for (f, v) in x.iter_mut().enumerate() {
-                let t = (f + 1) as f64 * inv;
+                let t = self.glide_t(f + 1);
                 let mut y = *v as f64;
                 for &i in &self.live[..self.n] {
-                    let (a, b) = (&self.cur[i], &self.target[i]);
-                    let c = Coefficients {
-                        b0: a.b0 + (b.b0 - a.b0) * t,
-                        b1: a.b1 + (b.b1 - a.b1) * t,
-                        b2: a.b2 + (b.b2 - a.b2) * t,
-                        a1: a.a1 + (b.a1 - a.a1) * t,
-                        a2: a.a2 + (b.a2 - a.a2) * t,
-                    };
+                    let c = lerp(&self.cur[i], &self.target[i], t);
                     y = run(&c, &mut self.z[i][side], y);
                 }
                 *v = y as f32;
@@ -288,9 +303,15 @@ impl MasterEq {
     /// After both sides: the glide is done; keep the state out of denormals.
     pub fn finish(&mut self) {
         if self.gliding {
-            self.cur = self.target;
-            self.gliding = false;
+            // No audio this cycle: nothing to glide through, land.
+            let ran = std::mem::take(&mut self.ran);
+            self.glide_at = if ran == 0 { self.glide_len } else { self.glide_at + ran };
+            if self.glide_at >= self.glide_len {
+                self.cur = self.target;
+                self.gliding = false;
+            }
         }
+        self.ran = 0;
         for &i in &self.live[..self.n] {
             for side in &mut self.z[i] {
                 for v in side.iter_mut() {
@@ -300,6 +321,30 @@ impl MasterEq {
                 }
             }
         }
+    }
+}
+
+/// How long a change glides (s).
+const GLIDE_S: f64 = 0.010;
+
+impl MasterEq {
+    /// Where the glide is `f` frames into this cycle (0 … 1).
+    #[inline]
+    fn glide_t(&self, f: usize) -> f64 {
+        ((self.glide_at + f) as f64 / self.glide_len as f64).min(1.0)
+    }
+}
+
+/// `a` → `b` by `t`. Each point between two stable sections is stable too
+/// (their stability region in (a1, a2) is convex).
+#[inline(always)]
+fn lerp(a: &Coefficients, b: &Coefficients, t: f64) -> Coefficients {
+    Coefficients {
+        b0: a.b0 + (b.b0 - a.b0) * t,
+        b1: a.b1 + (b.b1 - a.b1) * t,
+        b2: a.b2 + (b.b2 - a.b2) * t,
+        a1: a.a1 + (b.a1 - a.a1) * t,
+        a2: a.a2 + (b.a2 - a.a2) * t,
     }
 }
 
@@ -416,6 +461,37 @@ mod tests {
             .fold(0.0f32, f32::max);
         // A 1 kHz sine at 0.25 · 4 (12 dB) moves at most ~0.13 per sample.
         assert!(worst < 0.15, "largest step {worst}");
+    }
+
+    #[test]
+    fn a_change_glides_for_10_ms_at_any_quantum() {
+        // Frames until the coefficients reach the new setting, per quantum
+        // (it was one quantum: 32 frames, or 1024).
+        for quantum in [32usize, 256, 1024] {
+            let p = Published::default();
+            let mut eq = MasterEq::default();
+            let mut st = EqState::default();
+            st.bands[3].gain_db = 0.01;
+            p.set(&st);
+            let mut l = vec![0.1f32; quantum];
+            let mut r = l.clone();
+            eq.process(&p, 48_000, &mut l, &mut r);
+            for _ in 0..40 {
+                eq.process(&p, 48_000, &mut l, &mut r);
+            }
+            st.bands[3].gain_db = 12.0;
+            p.set(&st);
+            let mut frames = 0;
+            loop {
+                eq.process(&p, 48_000, &mut l, &mut r);
+                frames += quantum;
+                if !eq.gliding {
+                    break;
+                }
+                assert!(frames < 48_000, "never landed");
+            }
+            assert!((480..480 + quantum).contains(&frames), "quantum {quantum}: {frames} frames");
+        }
     }
 
     #[test]

@@ -5,6 +5,10 @@ pub(super) fn drop_plan(_s: &Shared, _why: &str) -> bool {
     false
 }
 
+pub(super) fn drop_plan_settled(_s: &Shared, _why: &str) -> bool {
+    false
+}
+
 pub(super) fn plan_json(_s: &Shared) -> Value {
     Value::Null
 }

@@ -177,6 +177,14 @@ impl AudioApp {
                 .unwrap_or_else(|| id.to_string())
         };
 
+        let virtuals = self.provider.borrow().virtual_devices();
+        let virtual_id_of = |id: &str| -> i32 {
+            virtuals
+                .iter()
+                .find(|v| v.name == id)
+                .and_then(|v| i32::try_from(v.id).ok())
+                .unwrap_or(0)
+        };
         let mut g: Vec<GNode> = placed
             .iter()
             .map(|(n, c, r, row)| {
@@ -216,6 +224,7 @@ impl AudioApp {
                     routeable: routeable.contains(n.id),
                     nest: row.nest,
                     head: row.head,
+                    virtual_id: virtual_id_of(n.id),
                 }
             })
             .collect();
@@ -235,6 +244,7 @@ impl AudioApp {
                 routeable: false,
                 nest: false,
                 head: true,
+                virtual_id: 0,
             });
         }
         let e: Vec<GEdge> = routes
@@ -242,7 +252,12 @@ impl AudioApp {
             .filter_map(|r| {
                 let (a_col, a_row) = pos(r.from)?;
                 let (b_col, b_row) = pos(r.to)?;
+                let removable = self.provider.borrow().edge_removable(r.from, r.to);
                 Some(GEdge {
+                    from_id: r.from.into(),
+                    to_id: r.to.into(),
+                    from_name: name_of(r.from).into(),
+                    to_name: name_of(r.to).into(),
                     a_col,
                     a_row,
                     b_col,
@@ -250,6 +265,7 @@ impl AudioApp {
                     channels: r.channels as i32,
                     selected: path.contains(r.from) && path.contains(r.to),
                     muted: muted(r.from),
+                    removable,
                 })
             })
             .collect();
@@ -257,6 +273,127 @@ impl AudioApp {
         self.edges.set_vec(e);
         let counts = ModelRc::new(VecModel::from(rows.to_vec()));
         self.broadcast(|s| s.set_col_rows(counts.clone()));
+        self.rebuild_midi_and_virtuals();
+    }
+
+    /// Populate the MIDI patchbay (3 columns by port topology) and virtual device list.
+    pub(super) fn rebuild_midi_and_virtuals(&self) {
+        let midi = self.provider.borrow().midi_graph();
+        let virtuals = self.provider.borrow().virtual_devices();
+
+        // Place MIDI nodes left-to-right by signal flow:
+        //   col 0: outputs only (senders / controllers)
+        //   col 1: inputs + outputs (bridges / hardware interfaces)
+        //   col 2: inputs only (receivers / softsynths)
+        let mut columns: [Vec<&MidiNode>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for n in &midi.nodes {
+            let has_in = !n.inputs.is_empty();
+            let has_out = !n.outputs.is_empty();
+            let col = match (has_in, has_out) {
+                (false, true) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+                (false, false) => 1,
+            };
+            columns[col].push(n);
+        }
+
+        let col_x = [24.0f32, 328.0, 632.0];
+        let mut gnodes = Vec::new();
+        let mut out_pos: HashMap<u64, (f32, f32, String)> = HashMap::new();
+        let mut in_pos: HashMap<u64, (f32, f32, String)> = HashMap::new();
+        let mut max_y: f32 = 420.0;
+
+        for (c, col_nodes) in columns.iter().enumerate() {
+            let mut y = 36.0f32;
+            for n in col_nodes {
+                let port_rows = n.inputs.len().max(n.outputs.len()).max(1);
+                let h = routing::MIDI_PORT_TOP + port_rows as f32 * routing::MIDI_PORT_STEP + 10.0;
+                let inputs: Vec<GMidiPort> = n
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let py = y + routing::MIDI_PORT_TOP + i as f32 * routing::MIDI_PORT_STEP + 10.0;
+                        in_pos.insert(p.id, (col_x[c], py, format!("{} · {}", n.label, p.label)));
+                        GMidiPort {
+                            id: i32::try_from(p.id).unwrap_or(0),
+                            label: p.label.as_str().into(),
+                            full_name: p.name.as_str().into(),
+                            row: i as i32,
+                        }
+                    })
+                    .collect();
+                let outputs: Vec<GMidiPort> = n
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let py = y + routing::MIDI_PORT_TOP + i as f32 * routing::MIDI_PORT_STEP + 10.0;
+                        out_pos.insert(
+                            p.id,
+                            (col_x[c] + routing::MIDI_BOX_W, py, format!("{} · {}", n.label, p.label)),
+                        );
+                        GMidiPort {
+                            id: i32::try_from(p.id).unwrap_or(0),
+                            label: p.label.as_str().into(),
+                            full_name: p.name.as_str().into(),
+                            row: i as i32,
+                        }
+                    })
+                    .collect();
+                gnodes.push(GMidiNode {
+                    id: n.id.as_str().into(),
+                    label: n.label.as_str().into(),
+                    col: c as i32,
+                    x: col_x[c],
+                    y,
+                    height: h,
+                    inputs: ModelRc::new(VecModel::from(inputs)),
+                    outputs: ModelRc::new(VecModel::from(outputs)),
+                });
+                y += h + 14.0;
+                max_y = max_y.max(y + 24.0);
+            }
+        }
+
+        let gedges: Vec<GMidiEdge> = midi
+            .links
+            .iter()
+            .filter_map(|l| {
+                let (x1, y1, out_lbl) = out_pos.get(&l.out_port)?;
+                let (x2, y2, in_lbl) = in_pos.get(&l.in_port)?;
+                Some(GMidiEdge {
+                    link_id: i32::try_from(l.id).unwrap_or(0),
+                    out_port: i32::try_from(l.out_port).unwrap_or(0),
+                    in_port: i32::try_from(l.in_port).unwrap_or(0),
+                    x1: *x1,
+                    y1: *y1,
+                    x2: *x2,
+                    y2: *y2,
+                    label: format!("{out_lbl} → {in_lbl}").into(),
+                })
+            })
+            .collect();
+
+        let midi_count = gnodes.len() as i32;
+        self.midi_nodes.set_vec(gnodes);
+        self.midi_edges.set_vec(gedges);
+        let vitems: Vec<GVirtualItem> = virtuals
+            .into_iter()
+            .map(|v| GVirtualItem {
+                id: i32::try_from(v.id).unwrap_or(0),
+                name: v.name.into(),
+                label: v.label.into(),
+                is_source: v.kind == VirtualKind::Source,
+            })
+            .collect();
+        self.virtual_devices.set_vec(vitems);
+        self.broadcast(|s| {
+            s.set_midi_count(midi_count);
+            s.set_midi_width(920.0);
+            s.set_midi_height(max_y);
+        });
     }
 
     /// Faders moved elsewhere (the DJ Booth's own volume, an AI fade, the

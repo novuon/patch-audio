@@ -1305,6 +1305,8 @@ pub struct Rt {
     fx_r: Box<[f32]>,
     tune_filters: [[eq::Biquad; TUNE_FILTERS]; 2],
     tune_active_count: usize,
+    /// The Tune generation whose filters are loaded (None: none yet).
+    tune_seen: Option<u64>,
     tune_guard: [patch_tune::PeakGuard; 1],
     /// Master limiter: the last stage of the program (never clips).
     limiter: limiter::Limiter,
@@ -1329,6 +1331,10 @@ pub struct Rt {
     bus_now: [f32; BUSES],
     /// A bus that something sent to this cycle.
     bus_fed: [bool; BUSES],
+    /// Frames of each AUX/FX bus (and of the stem bridge) written since
+    /// they were last cleared: only those are zeroed at the next cycle.
+    bus_dirty: [usize; BUSES],
+    bridge_dirty: usize,
     reverb: aux_fx::Reverb,
     delay: aux_fx::Delay,
     ceq_buf: Box<[f32]>,
@@ -1434,6 +1440,7 @@ impl Rt {
             fx_r: vec![0.0; MAX_FRAMES].into_boxed_slice(),
             tune_filters: std::array::from_fn(|_| std::array::from_fn(|_| eq::Biquad::default())),
             tune_active_count: 0,
+            tune_seen: None,
             tune_guard: [patch_tune::PeakGuard::new(-1.0, 48_000)],
             limiter: limiter::Limiter::new(MASTER_CEILING_DBFS, 48_000),
             master_eq: master_eq::MasterEq::default(),
@@ -1449,6 +1456,8 @@ impl Rt {
             send_now: [[0.0; BUSES]; MAX_CHANNELS + 1],
             bus_now,
             bus_fed: [false; BUSES],
+            bus_dirty: [0; BUSES],
+            bridge_dirty: 0,
             reverb: aux_fx::Reverb::default(),
             delay: aux_fx::Delay::default(),
             ceq_buf: vec![0.0; MAX_FRAMES].into_boxed_slice(),
@@ -1562,10 +1571,20 @@ impl Rt {
         self.grp[MAX_FRAMES..MAX_FRAMES + frames].fill(0.0);
         self.aux_grp[..frames].fill(0.0);
         self.aux_grp[MAX_FRAMES..MAX_FRAMES + frames].fill(0.0);
-        self.bridge_l[..frames].fill(0.0);
-        self.bridge_r[..frames].fill(0.0);
-        for b in 0..BUSES * 2 {
-            self.aux[b * MAX_FRAMES..b * MAX_FRAMES + frames].fill(0.0);
+        // Only what was written (an idle bus or bridge is still silent).
+        // By its written extent, not this block's: a longer block later
+        // must not find an earlier block's tail.
+        if self.bridge_dirty > 0 {
+            self.bridge_l[..self.bridge_dirty].fill(0.0);
+            self.bridge_r[..self.bridge_dirty].fill(0.0);
+            self.bridge_dirty = 0;
+        }
+        for b in 0..BUSES {
+            let n = std::mem::take(&mut self.bus_dirty[b]);
+            for side in 0..2 {
+                let at = (b * 2 + side) * MAX_FRAMES;
+                self.aux[at..at + n].fill(0.0);
+            }
         }
         self.bus_fed = [false; BUSES];
         let cueing = cue.is_some();
@@ -1783,6 +1802,7 @@ impl Rt {
                     let send = (bridge_on && d == bridge_source)
                         .then_some(p.stem_bridge_stem.load(Ordering::Relaxed) as usize);
                     let (pos, step) = if send.is_some() {
+                        self.bridge_dirty = self.bridge_dirty.max(frames);
                         self.consumers[d].pull_with_stem(
                             &p.decks[d],
                             &mut self.deck_l[..frames],
@@ -1971,15 +1991,21 @@ impl Rt {
                     }
                 };
                 let raw = &raw[..frames.min(raw.len())];
-                // EQ + filter in place on a copy; untouched when flat.
-                let buf = &mut self.eq_buf[..raw.len()];
-                buf.copy_from_slice(raw);
                 // A voiced microphone was trimmed before its processing.
                 let trim_here = trimmed && !voiced;
+                // EQ + filter in place on a copy; untouched when flat (no
+                // copy at all then).
+                let bypass = n_segs == 0 && !trim_here && self.lanes[c][side].bypasses(&eqs, fs);
+                let buf = &mut self.eq_buf[..raw.len()];
+                if !bypass {
+                    buf.copy_from_slice(raw);
+                }
                 if trim_here {
                     ramp_gain(buf, trim_from, trim_to);
                 }
-                let mut input: &[f32] = if n_segs == 0 {
+                let mut input: &[f32] = if bypass {
+                    raw
+                } else if n_segs == 0 {
                     if self.lanes[c][side].process(buf, &eqs, fs) || trim_here {
                         buf
                     } else {
@@ -2052,6 +2078,7 @@ impl Rt {
                         let at = (b * 2 + side) * MAX_FRAMES;
                         mix(&mut self.aux[at..at + n], input, a, (z - a) / n.max(1) as f32);
                         self.bus_fed[b] = true;
+                        self.bus_dirty[b] = self.bus_dirty[b].max(n);
                     }
                 }
                 let deck = p.deck_of[c].is_some();
@@ -2212,6 +2239,7 @@ impl Rt {
                 };
                 if route_on || self.bridge_fx.as_ref().is_some_and(|fx| fx.active(&settings)) {
                     if let Some(fx) = self.bridge_fx.as_mut() {
+                        self.bridge_dirty = self.bridge_dirty.max(frames);
                         fx.process(
                             &mut self.bridge_l[..frames],
                             &mut self.bridge_r[..frames],
@@ -2267,6 +2295,7 @@ impl Rt {
                     for (side, src) in [(0, &*gl), (1, &*gr)] {
                         let at = (b * 2 + side) * MAX_FRAMES;
                         mix(&mut self.aux[at..at + frames], src, from, (to - from) / frames.max(1) as f32);
+                        self.bus_dirty[b] = self.bus_dirty[b].max(frames);
                     }
                     self.bus_fed[b] = true;
                 }
@@ -2283,6 +2312,7 @@ impl Rt {
                     for (side, src) in [(0, &*gl), (1, &*gr)] {
                         let at = (b * 2 + side) * MAX_FRAMES;
                         mix(&mut self.aux[at..at + frames], src, from, (to - from) / frames.max(1) as f32);
+                        self.bus_dirty[b] = self.bus_dirty[b].max(frames);
                     }
                     self.bus_fed[b] = true;
                 }
@@ -2329,6 +2359,8 @@ impl Rt {
                 _ if !self.bus_fed[b] && !plugged => continue,
                 _ => {}
             }
+            // Processed in place from here on (an effect's tail, a plugin).
+            self.bus_dirty[b] = self.bus_dirty[b].max(frames);
             // FX 1 and 2: after the effect, before the return fader.
             if plugged && b >= 2 && let Some(pl) = self.plugins.as_mut() {
                 pl.process(1 + b, l, r);
@@ -2380,7 +2412,7 @@ impl Rt {
         // middle of publishing, retain the last compiled filters for this block.
         let generation = p.tune_generation.load(Ordering::Acquire);
         let mut published_count = None;
-        if generation & 1 == 0 {
+        if generation & 1 == 0 && self.tune_seen != Some(generation) {
             let filter_count = p
                 .tune_filter_count
                 .load(Ordering::Relaxed)
@@ -2402,6 +2434,7 @@ impl Rt {
                     self.tune_filters[1][i].set_normalized(coefficients[i]);
                 }
                 published_count = Some(filter_count);
+                self.tune_seen = Some(generation);
             }
         }
         if let Some(count) = published_count {
@@ -2422,12 +2455,9 @@ impl Rt {
         } else {
             0.0
         };
-        self.eq_buf[..frames].copy_from_slice(out_l);
-        out_l.fill(0.0);
-        mix(out_l, &self.eq_buf[..frames], g0, dg);
-        self.eq_buf[..frames].copy_from_slice(out_r);
-        out_r.fill(0.0);
-        mix(out_r, &self.eq_buf[..frames], g0, dg);
+        // In place, and nothing at all at unity.
+        gain_line(out_l, g0, dg);
+        gain_line(out_r, g0, dg);
         self.tune_gain = gain_target;
         if p.tune_protection.load(Ordering::Relaxed) {
             let ceiling = f32::from_bits(p.tune_ceiling.load(Ordering::Relaxed));
@@ -2448,12 +2478,8 @@ impl Rt {
             if from != 1.0 || to != 1.0 {
                 let n = frames.max(1) as f32;
                 let dg = (to - from) / n;
-                self.eq_buf[..frames].copy_from_slice(out_l);
-                out_l.fill(0.0);
-                mix(out_l, &self.eq_buf[..frames], from, dg);
-                self.eq_buf[..frames].copy_from_slice(out_r);
-                out_r.fill(0.0);
-                mix(out_r, &self.eq_buf[..frames], from, dg);
+                gain_line(out_l, from, dg);
+                gain_line(out_r, from, dg);
             }
             self.master_now = Some(to);
         }
@@ -2596,7 +2622,38 @@ pub fn mean_abs(x: &[f32]) -> f32 {
     if x.is_empty() {
         return 0.0;
     }
-    x.iter().map(|v| v.abs()).sum::<f32>() / x.len() as f32
+    // Eight running sums: one in-order f32 sum cannot be vectorised (the
+    // order of the additions is the result), these are.
+    let mut acc = [0.0f32; 8];
+    let mut chunks = x.chunks_exact(8);
+    for c in &mut chunks {
+        for (a, v) in acc.iter_mut().zip(c) {
+            *a += v.abs();
+        }
+    }
+    let mut sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for v in chunks.remainder() {
+        sum += v.abs();
+    }
+    sum / x.len() as f32
+}
+
+/// `x[n] *= g0 + n·dg` in place: the gain line `mix` would apply into a
+/// zeroed buffer (bit-identical while the gain holds), without the copy.
+/// Unity is skipped.
+#[inline]
+fn gain_line(x: &mut [f32], g0: f32, dg: f32) {
+    if dg == 0.0 {
+        if g0 != 1.0 {
+            for v in x.iter_mut() {
+                *v *= g0;
+            }
+        }
+        return;
+    }
+    for (n, v) in x.iter_mut().enumerate() {
+        *v *= g0 + n as f32 * dg;
+    }
 }
 
 pub fn now_ns() -> u64 {

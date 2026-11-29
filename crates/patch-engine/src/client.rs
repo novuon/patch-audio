@@ -261,6 +261,16 @@ pub fn upgrade(exe: &Path, force: bool, log: &mut dyn FnMut(&str)) -> Result<(),
         return ensure_running(exe);
     }
     let old = call(&json!({"op": "status"}))?;
+    // A transition under way does not cross over (its plan stays with the
+    // old engine): settle it onto one deck first, or both tracks would play
+    // on with the mixer frozen mid-blend (2026-11-29).
+    if force
+        && call(&json!({"op": "plan_cancel", "settle": true, "why": "engine upgrade"}))
+            .is_ok_and(|r| r["cancelled"].as_bool() == Some(true))
+    {
+        log("a transition was under way: settled onto one deck");
+        std::thread::sleep(std::time::Duration::from_millis(1_900));
+    }
     let mut decks = vec![];
     for d in ["a", "b", "c", "d"] {
         let Ok(st) = call(&json!({"op": "deck_status", "deck": d})) else {

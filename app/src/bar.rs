@@ -2018,4 +2018,19 @@ mod now_tests {
         let out = patch_audio_panel(&panel, "omarchy.audio").unwrap();
         assert!(out.contains("    PatchMark { anchors.fill: parent }\n"));
     }
+
+    #[test]
+    fn patch_section_sanitizes_dynamic_tooltips_and_queues_busy_clicks() {
+        assert!(SECTION.contains("function plainTooltip("));
+        assert!(SECTION.contains("property var queuedLayoutCmd"));
+        // Every dynamic tooltip mentioning modelData or layoutName goes through plainTooltip.
+        for line in SECTION.lines() {
+            if line.contains("tooltipText:") && (line.contains("modelData.") || line.contains("layoutName")) {
+                assert!(
+                    line.contains("patch.plainTooltip("),
+                    "dynamic tooltip must sanitize markup: {line}"
+                );
+            }
+        }
+    }
 }

@@ -285,6 +285,55 @@ impl Default for MeterFrame {
     }
 }
 
+/// A PipeWire MIDI port on a MIDI patchbay node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiPort {
+    pub id: u64,
+    pub name: String,
+    pub label: String,
+}
+
+/// A PipeWire MIDI node (with `Midi/Bridge` split per ALSA client).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiNode {
+    pub id: String,
+    pub name: String,
+    pub label: String,
+    pub inputs: Vec<MidiPort>,
+    pub outputs: Vec<MidiPort>,
+}
+
+/// A PipeWire MIDI link between exact numeric port IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MidiLink {
+    pub id: u64,
+    pub out_port: u64,
+    pub in_port: u64,
+}
+
+/// Snapshot of the live PipeWire MIDI patchbay.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MidiGraph {
+    pub nodes: Vec<MidiNode>,
+    pub links: Vec<MidiLink>,
+}
+
+/// Kind of user-created virtual PipeWire audio device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualKind {
+    Sink,
+    Source,
+}
+
+/// A user-managed virtual PipeWire audio device (`pv_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDevice {
+    pub id: u64,
+    pub name: String,
+    pub label: String,
+    pub kind: VirtualKind,
+}
+
 pub trait AudioProvider {
     fn provenance(&self) -> Provenance;
     /// Explicit Patch mode: expose hardware assignments and routing controls.
@@ -387,6 +436,50 @@ pub trait AudioProvider {
     /// Send `from` to `to` (replacing its current target).
     fn connect(&mut self, _from: &str, _to: &str) -> Result<(), String> {
         Err("not supported by this provider".into())
+    }
+
+    /// Whether the cable `from → to` can be removed directly from the Router.
+    fn edge_removable(&self, _from: &str, _to: &str) -> bool {
+        false
+    }
+
+    /// Remove the cable `from → to` directly from the Router.
+    fn disconnect(&mut self, _from: &str, _to: &str) -> Result<(), String> {
+        Err("this connection cannot be removed directly".into())
+    }
+
+    /// Current PipeWire MIDI graph (ALSA `Midi/Bridge` split per client).
+    fn midi_graph(&self) -> MidiGraph {
+        MidiGraph::default()
+    }
+
+    /// Connect two MIDI ports by their exact PipeWire numeric port IDs.
+    fn connect_midi(&mut self, _out_port: u64, _in_port: u64) -> Result<(), String> {
+        Err("MIDI patching is unavailable in this provider".into())
+    }
+
+    /// Remove a MIDI link by its exact PipeWire numeric link ID.
+    fn disconnect_midi(&mut self, _link_id: u64) -> Result<(), String> {
+        Err("MIDI patching is unavailable in this provider".into())
+    }
+
+    /// User-managed virtual PipeWire audio devices (`pv_*`).
+    fn virtual_devices(&self) -> Vec<VirtualDevice> {
+        vec![]
+    }
+
+    /// Create a user-managed virtual audio sink or source (`pv_*`).
+    fn create_virtual_device(
+        &mut self,
+        _kind: VirtualKind,
+        _label: Option<&str>,
+    ) -> Result<VirtualDevice, String> {
+        Err("virtual devices are unavailable in this provider".into())
+    }
+
+    /// Destroy a user-managed virtual audio device (refuses non-`pv_*` nodes).
+    fn destroy_virtual_device(&mut self, _node_id: u64) -> Result<(), String> {
+        Err("virtual devices are unavailable in this provider".into())
     }
 
     /// Nudge meter/ear sync for the current output; returns the trim in ms.

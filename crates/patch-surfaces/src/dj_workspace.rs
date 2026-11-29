@@ -491,6 +491,7 @@ impl View {
                 self.queue(kind,json!({"op":"mix_style",id:!on}))
             }
             "play_percent"=>self.queue(kind,json!({"op":"mix_style","source":"the DJ Booth's PLAYS row","play_percent":id.parse::<u64>().map_err(|_|"Invalid play length")?})),
+            "repeat_gap"=>self.queue(kind,json!({"op":"mix_style","source":"the DJ Booth's REPEATS row","repeat_gap_min":id.parse::<u64>().map_err(|_|"Invalid repeat gap")?})),
             "stem_prep"=>self.queue(kind,json!({"op":"mix_style","stem_prep":id})),
             "set_prep_stems"=>{
                 let ids:Vec<i64>=self.data.borrow()["coverage"]["set_preps"].as_array().into_iter().flatten().filter_map(|p|p["id"].as_i64()).collect();
@@ -590,7 +591,7 @@ impl View {
                         self.undo.borrow_mut().take();
                         a.set_undo_ready(false);
                     }
-                    if matches!(kind.as_str(), "style" | "style_switch" | "play_percent" | "play_step") {
+                    if matches!(kind.as_str(), "style" | "style_switch" | "play_percent" | "play_step" | "repeat_gap") {
                         self.message(&format!("Transitions: {}", field(&v, "summary")));
                         self.data.borrow_mut()["style"] = v;
                         self.push();
@@ -840,6 +841,7 @@ impl View {
         );
         let percent = st["play_percent"].as_i64().unwrap_or(100) as i32;
         a.set_play_percent(percent);
+        a.set_repeat_gap(st["repeat_gap_min"].as_i64().unwrap_or(120) as i32);
         a.set_stem_prep(field(st, "stem_prep").into());
         let about = field(
             st["stem_preps"].as_array().into_iter().flatten().find(|p| p["id"] == st["stem_prep"]).unwrap_or(&Value::Null),

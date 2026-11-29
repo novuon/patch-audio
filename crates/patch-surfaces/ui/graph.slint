@@ -1,5 +1,29 @@
 import { Theme, Label, Tag, SectionHeading, ListRow, Scroll, Host } from "@patch-ui/patch-ui.slint";
-import { AudioState, GNode, GEdge } from "state.slint";
+import { AudioState, GNode, GEdge, GMidiNode, GMidiPort, GMidiEdge, GVirtualItem } from "state.slint";
+
+component HeaderButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+    width: lbl.preferred-width + 16px;
+    height: 22px;
+    background: active ? Theme.selection : ta.has-hover ? Theme.hover : Theme.raised;
+    border-width: 1px;
+    border-color: active ? Theme.accent : ta.has-hover ? Theme.border-strong : Theme.border;
+    lbl := Text {
+        text: root.text;
+        color: root.active ? Theme.text-bright : Theme.text;
+        font-family: Theme.font;
+        font-size: Theme.fs-tiny;
+        font-weight: root.active ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
 
 component NodeBox inherits Rectangle {
     in property <GNode> node;
@@ -9,6 +33,7 @@ component NodeBox inherits Rectangle {
     callback drag-start(string, length, length);
     callback drag-move(length, length);
     callback drag-end();
+    callback hover-text-changed(string);
     // One line, always inside the border. A short destination row uses a
     // smaller size; a normal source row keeps the theme size.
     property <length> label-size: Math.min(Theme.fs, Math.max(8px, root.height * 0.62));
@@ -37,6 +62,17 @@ component NodeBox inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            if (self.has-hover) {
+                root.hover-text-changed(
+                    root.node.name + " · " + root.node.channels + " ch"
+                    + (root.node.detail != "" ? " · " + root.node.detail : "")
+                    + (root.node.targets != "" ? "  " + root.node.targets : "")
+                );
+            } else {
+                root.hover-text-changed("");
+            }
+        }
         clicked => {
             if root.node.id == "patch.plugins" { Host.focus-surface("plugins"); }
             else { AudioState.select(root.node.id); }
@@ -54,6 +90,13 @@ component NodeBox inherits Rectangle {
         width: 22px;
         mouse-cursor: crosshair;
         enabled: root.node.col < 2 && root.node.routeable;
+        changed has-hover => {
+            if (self.has-hover) {
+                root.hover-text-changed("Drag from " + root.node.name + " to patch");
+            } else {
+                root.hover-text-changed("");
+            }
+        }
         pointer-event(e) => {
             if (e.kind == PointerEventKind.down) {
                 root.drag-start(root.node.id, root.x + self.x + self.mouse-x, root.y + self.mouse-y);
@@ -65,7 +108,7 @@ component NodeBox inherits Rectangle {
     }
     HorizontalLayout {
         padding-left: root.nest-x + root.pad-x;
-        padding-right: root.pad-x + (root.height < 24px ? 4px : 8px);
+        padding-right: root.pad-x + (root.node.virtual-id > 0 ? 22px : (root.height < 24px ? 4px : 8px));
         spacing: root.height < 24px ? 2px : Theme.s2;
         VerticalLayout {
             alignment: center;
@@ -109,6 +152,32 @@ component NodeBox inherits Rectangle {
             }
         }
     }
+    // User-created virtual device (`pv_*`): remove right from its box.
+    if root.node.virtual-id > 0 && root.height >= 16px: Rectangle {
+        x: parent.width - 20px;
+        y: (parent.height - 14px) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: vdel.has-hover ? Theme.accent-soft : Theme.bg;
+        border-width: 1px;
+        border-color: vdel.has-hover ? Theme.accent : Theme.border-strong;
+        Text {
+            text: "×";
+            color: vdel.has-hover ? Theme.accent : Theme.text-dim;
+            font-family: Theme.font;
+            font-size: Theme.fs-tiny;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        vdel := TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => {
+                root.hover-text-changed(self.has-hover ? "Remove virtual device · " + root.node.name : "");
+            }
+            clicked => { AudioState.destroy-virtual(root.node.virtual-id); }
+        }
+    }
 }
 
 component Edge inherits Path {
@@ -121,7 +190,7 @@ component Edge inherits Path {
     in property <bool> orthogonal: false;
     in property <float> port-x;
     property <float> span: x2 - x1;
-    property <float> dx: Math.abs(span) < 1 ? 0 : Math.max(Math.min(span * 0.42, 140), 28);
+    property <float> dx: Math.abs(span) < 1 ? 0 : Math.max(Math.min(Math.abs(span) * 0.42, 140), 28);
     property <string> curve: "M " + x1 + " " + y1 + " C " + (x1 + dx) + " " + y1 + " " + (x2 - dx) + " " + y2 + " " + x2 + " " + y2;
     property <string> elbow: "M " + port-x + " " + y1 + " L " + x1 + " " + y1 + " L " + x2 + " " + y2 + " L " + port-x + " " + y2;
     commands: orthogonal ? elbow : curve;
@@ -145,6 +214,7 @@ component Edge inherits Path {
 
 // Node canvas: three columns (sources → processing → destinations).
 component GraphCanvas inherits Rectangle {
+    callback hover-changed(string);
     // Sources and processors share a row height taken from their own count.
     // Destinations are a much longer list and must not squash the other two
     // columns into hairlines.
@@ -173,6 +243,8 @@ component GraphCanvas inherits Rectangle {
     property <length> drag-y0;
     property <length> drag-x;
     property <length> drag-y;
+    property <int> drag-col: -1;
+    property <int> drag-row: -1;
     property <bool> dragging: drag-from != "";
 
     function drop() {
@@ -180,6 +252,9 @@ component GraphCanvas inherits Rectangle {
             AudioState.drop-at(root.drag-from, root.hit-col(root.drag-x), root.hit-row(root.drag-x, root.drag-y));
         }
         root.drag-from = "";
+        root.drag-col = -1;
+        root.drag-row = -1;
+        AudioState.set-graph-dragging(false);
     }
     // Column / row under a point, or -1 when it's not on a node box.
     pure function hit-col(x: length) -> int {
@@ -215,7 +290,7 @@ component GraphCanvas inherits Rectangle {
     // column titles
     for title[c] in ["Sources", "Processing", "Destinations"]: Label {
         x: root.col-x(c);
-        y: Theme.s3;
+        y: Theme.s2;
         width: root.col-w(c);
         height: Theme.row-h;
         text: title;
@@ -295,20 +370,76 @@ component GraphCanvas inherits Rectangle {
         drop-hot: root.dragging && n.id != root.drag-from && n.col > 0
             && root.drag-x >= self.x && root.drag-x <= self.x + self.width
             && root.drag-y >= self.y && root.drag-y <= self.y + self.height;
+        hover-text-changed(t) => { root.hover-changed(t); }
         drag-start(id, x, y) => {
             root.drag-from = id;
             root.drag-x0 = x;
             root.drag-y0 = y;
             root.drag-x = x;
             root.drag-y = y;
+            root.drag-col = -1;
+            root.drag-row = -1;
+            AudioState.set-graph-dragging(true);
             AudioState.select(id);
+            AudioState.drag-hover(id, -1, -1);
         }
         drag-move(x, y) => {
             root.drag-x = x;
             root.drag-y = y;
+            if (root.hit-col(x) != root.drag-col || root.hit-row(x, y) != root.drag-row) {
+                root.drag-col = root.hit-col(x);
+                root.drag-row = root.hit-row(x, y);
+                AudioState.drag-hover(root.drag-from, root.drag-col, root.drag-row);
+            }
         }
         drag-end() => {
             root.drop();
+        }
+    }
+
+    // Midpoint disconnect buttons on removable routes:
+    // - For col 0 → col 2 cables, sit cleanly in the open gutter between col 0 and col 1
+    //   instead of landing on top of a middle-column node box.
+    // - Drawn visibly for the selected signal path or on hover so the canvas stays clean.
+    for e in AudioState.edges: Rectangle {
+        property <bool> chain: e.a-col == e.b-col;
+        property <bool> skip: !self.chain && Math.abs(e.b-col - e.a-col) > 1;
+        property <bool> rail-left: e.a-col == 2;
+        property <float> box-x: root.col-x(e.a-col) / 1px;
+        property <float> box-w: root.col-w(e.a-col) / 1px;
+        property <float> port: rail-left ? self.box-x : self.box-x + self.box-w;
+        property <float> rail: rail-left ? self.port - 12 : self.port + 12;
+        property <float> y1: (root.row-y(e.a-col, e.a-row) + root.node-h-of(e.a-col) / 2) / 1px;
+        property <float> y2: (root.row-y(e.b-col, e.b-row) + root.node-h-of(e.b-col) / 2) / 1px;
+        property <float> x1: chain ? self.rail : (root.col-x(e.a-col) + root.col-w(e.a-col) + 1px) / 1px;
+        property <float> x2: chain ? self.rail : (root.col-x(e.b-col) - 1px) / 1px;
+        property <float> mx: skip ? (self.x1 + (root.lane / 1px) * 0.5) : ((self.x1 + self.x2) / 2);
+        property <float> my: skip ? (self.y1 * 0.8 + self.y2 * 0.2) : ((self.y1 + self.y2) / 2);
+        property <bool> shown: e.selected || cut-ta.has-hover;
+        visible: e.removable && !root.dragging;
+        x: self.mx * 1px - 8px;
+        y: self.my * 1px - 8px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: !self.shown ? transparent : cut-ta.has-hover ? Theme.accent-soft : Theme.bg;
+        border-width: self.shown ? 1px : 0px;
+        border-color: cut-ta.has-hover || e.selected ? Theme.accent : Theme.border-strong;
+        Text {
+            visible: parent.shown;
+            text: "×";
+            color: cut-ta.has-hover ? Theme.accent : Theme.text-dim;
+            font-family: Theme.font;
+            font-size: Theme.fs-tiny;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        cut-ta := TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => {
+                root.hover-changed(self.has-hover ? "Disconnect " + e.from-name + " → " + e.to-name : "");
+            }
+            clicked => { AudioState.disconnect-edge(e.from-id, e.to-id); }
         }
     }
 
@@ -318,15 +449,267 @@ component GraphCanvas inherits Rectangle {
         y1: root.drag-y0 / 1px;
         x2: root.drag-x / 1px;
         y2: root.drag-y / 1px;
-        stroke: Theme.accent;
+        stroke: AudioState.graph-drag-valid ? Theme.accent : Theme.text-faint;
         stroke-width: 2px;
     }
-    if root.dragging: Label {
-        x: root.drag-x + 12px;
-        y: root.drag-y - 18px;
-        text: "drop on a destination to patch";
-        tone: "accent";
-        small: true;
+    if root.dragging: Rectangle {
+        x: root.drag-x - 4px;
+        y: root.drag-y - 4px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: AudioState.graph-drag-valid ? Theme.accent : Theme.text-faint;
+    }
+    if root.dragging: Rectangle {
+        x: Math.max(8px, Math.min(root.width - hint-lbl.preferred-width - 20px, root.drag-x + 12px));
+        y: Math.max(8px, root.drag-y - 24px);
+        width: hint-lbl.preferred-width + 12px;
+        height: Theme.fs-tiny + 8px;
+        background: Theme.bg-deep;
+        border-width: 1px;
+        border-color: AudioState.graph-drag-valid ? Theme.accent : Theme.border-strong;
+        hint-lbl := Text {
+            text: AudioState.graph-drag-hint;
+            color: AudioState.graph-drag-valid ? Theme.accent : Theme.text-dim;
+            font-family: Theme.font;
+            font-size: Theme.fs-tiny;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// MIDI patchbay: ALSA Midi/Bridge split per client, linked by exact numeric port IDs.
+component MidiCanvas inherits Rectangle {
+    callback hover-changed(string);
+    property <int> drag-out: 0;
+    property <float> drag-x0: 0;
+    property <float> drag-y0: 0;
+    property <float> drag-x: 0;
+    property <float> drag-y: 0;
+    property <bool> dragging: drag-out > 0;
+    property <length> box-w: 256px;
+
+    if AudioState.midi-nodes.length == 0: VerticalLayout {
+        alignment: center;
+        spacing: Theme.s2;
+        Label {
+            text: "No MIDI devices in PipeWire";
+            tone: "dim";
+            horizontal-alignment: center;
+        }
+        Label {
+            text: "Plug in a MIDI controller or synth, then click Refresh";
+            tone: "faint";
+            small: true;
+            horizontal-alignment: center;
+        }
+    }
+
+    if AudioState.midi-nodes.length > 0: Scroll {
+        Rectangle {
+            width: Math.max(root.width - 12px, AudioState.midi-width * 1px);
+            height: Math.max(root.height - 12px, AudioState.midi-height * 1px);
+
+            for title[c] in ["MIDI Outputs", "Devices & Bridges", "MIDI Inputs"]: Label {
+                x: (24 + c * 304) * 1px;
+                y: 8px;
+                width: root.box-w;
+                height: Theme.row-h;
+                text: title;
+                tone: "faint";
+                small: true;
+                caps: true;
+                font-weight: 700;
+                horizontal-alignment: c == 0 ? left : c == 1 ? center : right;
+            }
+
+            // Active MIDI cables
+            for e in AudioState.midi-edges: Edge {
+                x1: e.x1;
+                y1: e.y1;
+                x2: e.x2;
+                y2: e.y2;
+                stroke: Theme.accent;
+                stroke-width: 1.8px;
+            }
+
+            // MIDI node boxes
+            for n in AudioState.midi-nodes: Rectangle {
+                x: n.x * 1px;
+                y: n.y * 1px;
+                width: root.box-w;
+                height: n.height * 1px;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 24px;
+                    background: Theme.bg-deep;
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: n.label;
+                        color: Theme.text-bright;
+                        font-family: Theme.font;
+                        font-size: Theme.fs-tiny;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                // Input ports (left side)
+                for p in n.inputs: Rectangle {
+                    x: 0;
+                    y: (28 + p.row * 22) * 1px;
+                    width: parent.width / 2 - 4px;
+                    height: 20px;
+                    Rectangle {
+                        x: -4px;
+                        y: 6px;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: in-ta.has-hover ? Theme.accent : Theme.text-faint;
+                    }
+                    Text {
+                        x: 8px;
+                        width: parent.width - 10px;
+                        height: parent.height;
+                        text: p.label;
+                        color: Theme.text-dim;
+                        font-family: Theme.font;
+                        font-size: Theme.fs-tiny;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    in-ta := TouchArea {
+                        changed has-hover => {
+                            root.hover-changed(self.has-hover ? n.label + " · IN · " + p.full-name + " (#" + p.id + ")" : "");
+                        }
+                    }
+                }
+
+                // Output ports (right side, drag to patch)
+                for p in n.outputs: Rectangle {
+                    x: parent.width / 2 + 4px;
+                    y: (28 + p.row * 22) * 1px;
+                    width: parent.width / 2 - 4px;
+                    height: 20px;
+                    Text {
+                        x: 0;
+                        width: parent.width - 10px;
+                        height: parent.height;
+                        text: p.label;
+                        color: out-ta.has-hover || root.drag-out == p.id ? Theme.text-bright : Theme.text-dim;
+                        font-family: Theme.font;
+                        font-size: Theme.fs-tiny;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        x: parent.width - 4px;
+                        y: 6px;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: out-ta.has-hover || root.drag-out == p.id ? Theme.accent : Theme.text-faint;
+                    }
+                    out-ta := TouchArea {
+                        mouse-cursor: crosshair;
+                        changed has-hover => {
+                            root.hover-changed(self.has-hover ? "Drag " + n.label + " · " + p.label + " (#" + p.id + ") onto a MIDI input" : "");
+                        }
+                        pointer-event(e) => {
+                            if (e.kind == PointerEventKind.down) {
+                                root.drag-out = p.id;
+                                root.drag-x0 = n.x + (root.box-w / 1px);
+                                root.drag-y0 = n.y + 28 + p.row * 22 + 10;
+                                root.drag-x = root.drag-x0;
+                                root.drag-y = root.drag-y0;
+                                AudioState.set-graph-dragging(true);
+                                AudioState.midi-hover(p.id, root.drag-x, root.drag-y);
+                            } else if (e.kind == PointerEventKind.up) {
+                                if (root.drag-out > 0) {
+                                    AudioState.midi-drop(root.drag-out, root.drag-x, root.drag-y);
+                                }
+                                root.drag-out = 0;
+                                AudioState.set-graph-dragging(false);
+                            }
+                        }
+                        moved => {
+                            if (self.pressed && root.drag-out > 0) {
+                                root.drag-x = n.x + (parent.x + self.mouse-x) / 1px;
+                                root.drag-y = n.y + (parent.y + self.mouse-y) / 1px;
+                                AudioState.midi-hover(root.drag-out, root.drag-x, root.drag-y);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Midpoint disconnect buttons on MIDI cables
+            for e in AudioState.midi-edges: Rectangle {
+                visible: !root.dragging;
+                x: ((e.x1 + e.x2) / 2) * 1px - 8px;
+                y: ((e.y1 + e.y2) / 2) * 1px - 8px;
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: mcut.has-hover ? Theme.accent-soft : Theme.bg;
+                border-width: 1px;
+                border-color: mcut.has-hover ? Theme.accent : Theme.border-strong;
+                Text {
+                    text: "×";
+                    color: mcut.has-hover ? Theme.accent : Theme.text-dim;
+                    font-family: Theme.font;
+                    font-size: Theme.fs-tiny;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                mcut := TouchArea {
+                    mouse-cursor: pointer;
+                    changed has-hover => {
+                        root.hover-changed(self.has-hover ? "Disconnect MIDI · " + e.label : "");
+                    }
+                    clicked => { AudioState.disconnect-midi(e.link-id); }
+                }
+            }
+
+            // Live pending MIDI cable
+            if root.dragging: Edge {
+                x1: root.drag-x0;
+                y1: root.drag-y0;
+                x2: root.drag-x;
+                y2: root.drag-y;
+                stroke: AudioState.graph-drag-valid ? Theme.accent : Theme.text-faint;
+                stroke-width: 2px;
+            }
+            if root.dragging: Rectangle {
+                x: Math.max(8px, root.drag-x * 1px + 12px);
+                y: Math.max(8px, root.drag-y * 1px - 22px);
+                width: mhint.preferred-width + 12px;
+                height: Theme.fs-tiny + 8px;
+                background: Theme.bg-deep;
+                border-width: 1px;
+                border-color: AudioState.graph-drag-valid ? Theme.accent : Theme.border-strong;
+                mhint := Text {
+                    text: AudioState.graph-drag-hint;
+                    color: AudioState.graph-drag-valid ? Theme.accent : Theme.text-dim;
+                    font-family: Theme.font;
+                    font-size: Theme.fs-tiny;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
     }
 }
 
@@ -381,12 +764,61 @@ component RouteList inherits Rectangle {
     }
 }
 
+// Narrow MIDI fallback list.
+component MidiRouteList inherits Rectangle {
+    Scroll {
+        VerticalLayout {
+            SectionHeading { text: "MIDI Links"; }
+            for e in AudioState.midi-edges: ListRow {
+                Label {
+                    text: e.label;
+                    tone: "normal";
+                    horizontal-stretch: 1;
+                }
+                HeaderButton {
+                    text: "×";
+                    clicked => { AudioState.disconnect-midi(e.link-id); }
+                }
+            }
+            if AudioState.midi-edges.length == 0: Label {
+                text: "No MIDI links";
+                tone: "faint";
+                small: true;
+            }
+            SectionHeading { text: "MIDI Devices"; }
+            for n in AudioState.midi-nodes: ListRow {
+                Label {
+                    text: n.label;
+                    tone: "bright";
+                    horizontal-stretch: 1;
+                }
+                Label {
+                    text: n.inputs.length + " in · " + n.outputs.length + " out";
+                    tone: "dim";
+                    small: true;
+                }
+            }
+        }
+    }
+}
+
 export component GraphSurface inherits Rectangle {
     init => { keys.focus(); }
     property <bool> compact: self.width < 560px || self.height < 300px;
+    property <bool> midi-mode: false;
+    property <string> hover-text: "";
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(e) => {
+            if (e.text == "m") {
+                root.midi-mode = !root.midi-mode;
+                if (root.midi-mode) { AudioState.refresh-graph(); }
+                return accept;
+            }
+            if (root.midi-mode) {
+                if (e.text == "r") { AudioState.refresh-graph(); return accept; }
+                return reject;
+            }
             if (e.text == Key.UpArrow || e.text == "k") { AudioState.move-selection(0, -1); return accept; }
             if (e.text == Key.DownArrow || e.text == "j") { AudioState.move-selection(0, 1); return accept; }
             if (e.text == Key.LeftArrow || e.text == "h") { AudioState.move-selection(-1, 0); return accept; }
@@ -396,17 +828,152 @@ export component GraphSurface inherits Rectangle {
             if (e.text == "r") { AudioState.toggle-through-patch(AudioState.selected); return accept; }
             return reject;
         }
-        if !root.compact: GraphCanvas { }
-        if root.compact: RouteList { }
-        if AudioState.toast != "": Rectangle {
-            x: Theme.s4;
-            y: root.height - self.height - Theme.s3;
-            width: t.preferred-width + 2 * Theme.s3;
-            height: Theme.row-h;
-            background: Theme.bg-deep;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            t := Label { text: AudioState.toast; tone: "dim"; small: true; horizontal-alignment: center; }
+        VerticalLayout {
+            // Slim Router toolbar: Audio | MIDI switch, managed virtual devices, + Virtual output/input.
+            Rectangle {
+                height: 32px;
+                background: Theme.bg-deep;
+                HorizontalLayout {
+                    padding-left: Theme.s3;
+                    padding-right: Theme.s3;
+                    padding-top: 5px;
+                    padding-bottom: 5px;
+                    spacing: Theme.s2;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        HeaderButton {
+                            text: "Audio";
+                            active: !root.midi-mode;
+                            clicked => { root.midi-mode = false; }
+                        }
+                        HeaderButton {
+                            text: AudioState.midi-count > 0 ? "MIDI (" + AudioState.midi-count + ")" : "MIDI";
+                            active: root.midi-mode;
+                            clicked => {
+                                root.midi-mode = true;
+                                AudioState.refresh-graph();
+                            }
+                        }
+                        if !root.midi-mode && AudioState.virtual-devices.length > 0 && !root.compact: HorizontalLayout {
+                            spacing: 4px;
+                            padding-left: 8px;
+                            for v in AudioState.virtual-devices: Rectangle {
+                                height: 22px;
+                                width: vrow.preferred-width + 12px;
+                                background: Theme.raised;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                vrow := HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 4px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: v.label;
+                                        color: Theme.text-dim;
+                                        font-family: Theme.font;
+                                        font-size: Theme.fs-tiny;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 14px;
+                                        height: 14px;
+                                        y: 4px;
+                                        border-radius: 7px;
+                                        background: vrm.has-hover ? Theme.accent-soft : transparent;
+                                        Text {
+                                            text: "×";
+                                            color: vrm.has-hover ? Theme.accent : Theme.text-faint;
+                                            font-family: Theme.font;
+                                            font-size: Theme.fs-tiny;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        vrm := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { AudioState.destroy-virtual(v.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        alignment: end;
+                        if !root.midi-mode: HeaderButton {
+                            text: root.compact ? "+ Output" : "+ Virtual output";
+                            clicked => { AudioState.create-virtual("sink"); }
+                        }
+                        if !root.midi-mode: HeaderButton {
+                            text: root.compact ? "+ Input" : "+ Virtual input";
+                            clicked => { AudioState.create-virtual("source"); }
+                        }
+                        if root.midi-mode: HeaderButton {
+                            text: "Refresh";
+                            clicked => { AudioState.refresh-graph(); }
+                        }
+                    }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+            }
+
+            Rectangle {
+                vertical-stretch: 1;
+                if !root.midi-mode && !root.compact: GraphCanvas {
+                    width: parent.width;
+                    height: parent.height;
+                    hover-changed(t) => { root.hover-text = t; }
+                }
+                if !root.midi-mode && root.compact: RouteList {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if root.midi-mode && !root.compact: MidiCanvas {
+                    width: parent.width;
+                    height: parent.height;
+                    hover-changed(t) => { root.hover-text = t; }
+                }
+                if root.midi-mode && root.compact: MidiRouteList {
+                    width: parent.width;
+                    height: parent.height;
+                }
+            }
+
+            // Quiet status strip: toast, hover target, or subtle hint.
+            Rectangle {
+                height: 22px;
+                background: Theme.bg-deep;
+                Rectangle {
+                    y: 0;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.border;
+                }
+                Text {
+                    x: Theme.s3;
+                    width: parent.width - 2 * Theme.s3;
+                    height: parent.height;
+                    text: AudioState.toast != ""
+                        ? AudioState.toast
+                        : root.hover-text != ""
+                            ? root.hover-text
+                            : root.midi-mode
+                                ? "Drag a MIDI output port onto a MIDI input · click × on a cable to disconnect · m for Audio"
+                                : "Drag an output port to patch · click × on a removable cable to disconnect · m for MIDI";
+                    color: AudioState.toast != "" ? Theme.text : Theme.text-faint;
+                    font-family: Theme.font;
+                    font-size: Theme.fs-tiny;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
         }
     }
 }

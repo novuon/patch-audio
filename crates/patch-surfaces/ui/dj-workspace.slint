@@ -29,6 +29,8 @@ export global DjWorkspaceState {
     in property <string> stems-hint;
     in property <string> stems-batch-status;
     in property <int> play-percent: 100;
+    // REPEATS: minutes a played track stays away (0 = never in a set).
+    in property <int> repeat-gap: 120;
     in property <string> play-status;
     // Stem preparation (see patch_core::mix_style::StemPrep): the level
     // chosen ("auto", "off", "when_needed", "ahead", "everything"; "" until
@@ -638,6 +640,26 @@ component SetupCard inherits Rectangle {
             Button { text: "+"; compact: true; enabled: root.style-ready && DjWorkspaceState.play-percent < 100; clicked => { DjWorkspaceState.action("play_step", "+5"); } }
         }
         if !root.terse: WrapNote { text: DjWorkspaceState.play-status; tone: "faint"; }
+    }
+    SettingRow {
+        label: "REPEATS";
+        stacked: root.stacked;
+        HorizontalLayout {
+            spacing: Theme.s2;
+            for g in [{ m: 30, t: "30 min" }, { m: 60, t: "1 h" }, { m: 120, t: "2 h" }, { m: 240, t: "4 h" }, { m: 0, t: "Never" }]: Button {
+                text: g.t;
+                compact: true; horizontal-stretch: 1; min-width: 0px;
+                lit: DjWorkspaceState.repeat-gap == g.m;
+                enabled: root.style-ready;
+                clicked => { if (DjWorkspaceState.repeat-gap != g.m) { DjWorkspaceState.action("repeat_gap", "" + g.m); } }
+            }
+        }
+        if !root.terse: WrapNote {
+            text: DjWorkspaceState.repeat-gap == 0
+                ? "A track plays once a set; when all have played, the last one plays out."
+                : "A played track comes back only after this long; when all have played, the set starts over from the longest unheard.";
+            tone: "faint";
+        }
     }
     SettingRow {
         label: "LEVELS";

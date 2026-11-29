@@ -407,6 +407,9 @@ pub struct Set {
     /// Seconds the arc was set back (an open set going round again); the
     /// start time stays what it was.
     pub arc_back: u64,
+    /// Every track has played and REPEATS is "never in this set": the
+    /// playing track plays out and the set finishes.
+    pub exhausted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -511,6 +514,65 @@ impl Set {
             .saturating_sub(self.started)
             .saturating_sub(self.paused_seconds)
     }
+    /// REPEATS: whether `path` played in this set less than `gap_min`
+    /// minutes ago (any play at all when `gap_min` is 0: never again in
+    /// this set). Set time, so a pause does not count as time away.
+    pub fn resting(&self, path: &str, gap_min: u16, now: u64) -> bool {
+        let Some(last) = self.log.iter().rev().find(|e| e.path == path) else {
+            return false;
+        };
+        gap_min == 0 || (self.elapsed(now) as f64 - last.at) < f64::from(gap_min) * 60.0
+    }
+
+    /// How often `path` played in this set.
+    pub fn plays(&self, path: &str) -> usize {
+        self.log.iter().filter(|e| e.path == path).count()
+    }
+
+    /// Once every track of `pool` has played: the next round, the tracks
+    /// played fewest times (each comes back once a round) that have rested
+    /// REPEATS' gap. When the pool is too short for the gap, the longest
+    /// unheard half of the round instead (true). None with `gap_min` 0
+    /// (never again in this set): the set is done.
+    pub fn next_round(
+        &self,
+        pool: &[String],
+        playing: &str,
+        gap_min: u16,
+        now: u64,
+    ) -> Option<(Vec<String>, bool)> {
+        if gap_min == 0 {
+            return None;
+        }
+        let others: Vec<&String> = pool.iter().filter(|p| *p != playing).collect();
+        let Some(fewest) = others.iter().map(|p| self.plays(p)).min() else {
+            return Some((vec![], false));
+        };
+        let round: Vec<&String> = others
+            .into_iter()
+            .filter(|p| self.plays(p) == fewest)
+            .collect();
+        let rested: Vec<String> = round
+            .iter()
+            .filter(|p| !self.resting(p, gap_min, now))
+            .map(|p| (*p).clone())
+            .collect();
+        if !rested.is_empty() {
+            return Some((rested, false));
+        }
+        let last = |p: &str| {
+            self.log
+                .iter()
+                .rev()
+                .find(|e| e.path == p)
+                .map_or(f64::NEG_INFINITY, |e| e.at)
+        };
+        let mut oldest: Vec<&String> = round;
+        oldest.sort_by(|a, b| last(a).total_cmp(&last(b)));
+        let keep = oldest.len().div_ceil(2).max(1);
+        Some((oldest.into_iter().take(keep).cloned().collect(), true))
+    }
+
     pub fn source_collections(&self) -> Vec<i64> {
         if self.collections.is_empty() {
             self.collection.into_iter().collect()
@@ -1206,5 +1268,51 @@ mod workspace_tests {
         set.paused = false;
         set.paused_seconds = 840;
         assert_eq!(set.elapsed(1010), 70);
+    }
+}
+
+#[cfg(test)]
+mod repeats_tests {
+    use super::*;
+
+    fn set_at(log: &[(&str, f64)], started: u64) -> Set {
+        Set {
+            on: true,
+            started,
+            log: log
+                .iter()
+                .map(|(p, at)| SetEntry { path: (*p).into(), at: *at, ..Default::default() })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_track_rests_for_repeats_gap_in_set_time() {
+        // 3 h into the set: "a" played 2.5 h ago, "b" 30 min ago.
+        let s = set_at(&[("a", 1800.0), ("b", 9000.0)], 0);
+        let now = 10_800;
+        assert!(!s.resting("a", 120, now));
+        assert!(s.resting("b", 120, now));
+        assert!(s.resting("a", 0, now), "0: never again in this set");
+        assert!(!s.resting("c", 0, now), "never played: free");
+    }
+
+    #[test]
+    fn every_track_comes_back_once_a_round_from_the_rested_ones() {
+        // Reported 2026-11-29: a 100-track collection played 9½ hours and
+        // the best-fitting track came back 8 times.
+        let pool: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let s = set_at(&[("a", 0.0), ("b", 600.0), ("c", 1200.0), ("d", 1800.0), ("a", 9000.0)], 0);
+        let now = 10_000;
+        let (round, short) = s.next_round(&pool, "a", 60, now).unwrap();
+        assert!(!short);
+        assert_eq!(round, vec!["b", "c", "d"], "a already came back this round");
+        // A gap longer than the pool lasts: the longest unheard half.
+        let (round, short) = s.next_round(&pool, "a", 240, now).unwrap();
+        assert!(short);
+        assert_eq!(round, vec!["b", "c"]);
+        // Never again in this set: the set is done.
+        assert!(s.next_round(&pool, "a", 0, now).is_none());
     }
 }

@@ -1539,3 +1539,76 @@ fn four_deck_input_trims_are_independent_pre_fader_and_ramped() {
     unsafe { p.meters.drain(|b| blocks.push(b)) };
     assert!(blocks.last().unwrap().ch_peak[..4].iter().flatten().all(|v| (*v - 0.025).abs() < 1e-6));
 }
+
+#[test]
+fn a_bus_cleared_by_what_was_written_never_keeps_an_old_tail() {
+    // AUX 1 fed in long blocks, then left alone through short ones, then
+    // fed again in a long block: the new send ramps up from silence (the
+    // buses are now cleared only as far as they were written).
+    let p = Arc::new(Params::new(&["bus", "mic-1"]));
+    p.master_limiter.store(false, Ordering::Relaxed);
+    let x = vec![0.1f32; 512];
+    let mut rt = Rt::new(p.clone());
+    let run = |rt: &mut Rt, n: usize| {
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let ins = [Some(&x[..n]), Some(&x[..n]), None, None];
+        rt.process(&clock(n as u32), &ins, [&mut l, &mut r], None);
+    };
+    p.set_send(0, 0, 0.5);
+    run(&mut rt, 512);
+    run(&mut rt, 512);
+    assert!(rt.aux_audio(0, 512).unwrap()[0].iter().all(|v| (v - 0.05).abs() < 1e-5));
+    p.set_send(0, 0, 0.0);
+    for _ in 0..3 {
+        run(&mut rt, 256);
+    }
+    assert!(rt.aux_audio(0, 256).is_none(), "nothing sent");
+    p.set_send(0, 0, 0.5);
+    run(&mut rt, 512);
+    let aux = rt.aux_audio(0, 512).unwrap()[0].to_vec();
+    for (i, v) in aux.iter().enumerate() {
+        let want = 0.05 * i as f32 / 512.0;
+        assert!((v - want).abs() < 1e-4, "frame {i}: {v}, want {want}");
+    }
+}
+
+/// `cargo test --release -p patch-engine rt_cycle_cost -- --ignored --nocapture`
+/// The whole RT cycle at 48 kHz / 256 frames, 16 channels: flat (no EQ),
+/// every channel's Isolator EQ engaged, and nothing connected (idle).
+#[test]
+#[ignore]
+fn rt_cycle_cost() {
+    let names: Vec<String> = (0..16).map(|c| format!("ch{c}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let inputs: Vec<Vec<f32>> = (0..32)
+        .map(|i| (0..256).map(|n| ((n as f32) * 0.013 + i as f32).sin() * 0.5).collect())
+        .collect();
+    for (label, eq_on, connected) in [("flat", false, true), ("eq", true, true), ("idle", false, false)] {
+        let p = Arc::new(Params::new(&refs));
+        if eq_on {
+            for c in 0..16 {
+                p.set_eq(c, eq::Settings { low: 0.5, mid: 1.0, high: 1.2, filter: 0.0 });
+            }
+        }
+        let mut rt = Rt::new(p.clone());
+        let ins: Vec<Option<&[f32]>> =
+            inputs.iter().map(|v| connected.then_some(v.as_slice())).collect();
+        let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 256]);
+        let mut ns = Vec::with_capacity(20_000);
+        for k in 0..22_000u64 {
+            let mut c = clock(256);
+            c.position = k * 256;
+            let t = std::time::Instant::now();
+            rt.process(&c, &ins, [&mut l, &mut r], None);
+            if k >= 2_000 {
+                ns.push(t.elapsed().as_nanos() as u64);
+            }
+            // SAFETY: this thread is the only consumer.
+            unsafe { p.meters.drain(|b| { std::hint::black_box(b); }) };
+            unsafe { p.program.drain(|x| { std::hint::black_box(x); }) };
+        }
+        ns.sort_unstable();
+        let pct = |q: f64| ns[((ns.len() as f64 * q) as usize).min(ns.len() - 1)] as f64 / 1000.0;
+        println!("rt_cycle_cost {label}: p50 {:.2} µs, p99 {:.2} µs", pct(0.5), pct(0.99));
+    }
+}

@@ -429,6 +429,11 @@ pub struct AudioApp {
     provider: RefCell<Box<dyn AudioProvider>>,
     nodes: Rc<VecModel<GNode>>,
     edges: Rc<VecModel<GEdge>>,
+    graph_dragging: Cell<bool>,
+    graph_dirty: Cell<bool>,
+    midi_nodes: Rc<VecModel<GMidiNode>>,
+    midi_edges: Rc<VecModel<GMidiEdge>>,
+    virtual_devices: Rc<VecModel<GVirtualItem>>,
     strips: Rc<VecModel<StripItem>>,
     in_channels: Rc<VecModel<ChannelLevel>>,
     out_channels: Rc<VecModel<ChannelLevel>>,
@@ -1016,6 +1021,9 @@ impl AudioApp {
             s.set_plugins_insert(if on { name.to_uppercase() } else { "OFF".into() }.into());
         }
         s.set_edges(self.edges.clone().into());
+        s.set_midi_nodes(self.midi_nodes.clone().into());
+        s.set_midi_edges(self.midi_edges.clone().into());
+        s.set_virtual_devices(self.virtual_devices.clone().into());
         s.set_strips(self.strips.clone().into());
         s.set_in_channels(self.in_channels.clone().into());
         s.set_out_channels(self.out_channels.clone().into());
@@ -1103,6 +1111,16 @@ impl AudioApp {
         on!(on_voice_set, |a, ch, key, on, amount| a
             .voice_set(&ch, &key, on, amount));
         on!(on_drop_at, |a, from, col, row| a.drop_at(&from, col, row));
+        on!(on_set_graph_dragging, |a, dragging| a.set_graph_dragging(dragging));
+        on!(on_drag_hover, |a, from, col, row| a.drag_hover(&from, col, row));
+        on!(on_disconnect_edge, |a, from, to| a.disconnect_edge(&from, &to));
+        on!(on_connect_midi, |a, out_id, in_id| a.connect_midi(out_id, in_id));
+        on!(on_midi_hover, |a, out_id, x, y| a.midi_hover(out_id, x, y));
+        on!(on_midi_drop, |a, out_id, x, y| a.midi_drop(out_id, x, y));
+        on!(on_disconnect_midi, |a, link_id| a.disconnect_midi(link_id));
+        on!(on_refresh_graph, |a| a.refresh_graph_now());
+        on!(on_create_virtual, |a, kind| a.create_virtual(&kind));
+        on!(on_destroy_virtual, |a, id| a.destroy_virtual(id));
         on!(on_restore_routing, |a| a.restore_routing());
         on!(on_reset_loudness, |a| a
             .provider

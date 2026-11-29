@@ -65,6 +65,17 @@ impl Biquad {
         );
     }
 
+    /// RBJ cookbook all-pass: flat magnitude, the phase of an LR4 split's
+    /// summed outputs at the same frequency when `q` is Butterworth's.
+    pub fn allpass(&mut self, f: f64, q: f64, fs: f64) {
+        let w = 2.0 * PI * (f / fs).min(0.49);
+        let (c, al) = (w.cos(), w.sin() / (2.0 * q));
+        self.set(
+            [1.0 - al, -2.0 * c, 1.0 + al],
+            [1.0 + al, -2.0 * c, 1.0 - al],
+        );
+    }
+
     /// Transposed direct form II.
     #[inline]
     pub fn run(&mut self, x: f64) -> f64 {
@@ -177,8 +188,9 @@ fn filter_cutoff(k: f64) -> (bool, f64) {
 pub struct Lane {
     x1: Lr4,
     x2: Lr4,
-    /// Phase match for the low band (same LP+HP pair as the upper split).
-    x2_low: Lr4,
+    /// Phase match for the low band: the upper split's LP+HP sum, which is
+    /// exactly a 2nd-order all-pass (one biquad instead of four).
+    x2_low: Biquad,
     filt: [Biquad; 2],
     /// Gains reached at the end of the last block.
     gain: [f64; 3],
@@ -188,6 +200,8 @@ pub struct Lane {
     /// rate changed since, so they must be designed again).
     designed: f64,
     fs: f64,
+    /// Per-chunk step of the knob glide at `fs` (0.35 at 48 kHz).
+    glide: f64,
     active: bool,
     filter_on: bool,
     /// Resonance compensation reached (linear): half the filter's bump in
@@ -221,9 +235,10 @@ impl Lane {
     fn design(&mut self, fs: f64) {
         self.fs = fs;
         self.designed = f64::NAN;
+        self.glide = knob_glide(fs);
         self.x1.design(LOW_HZ, fs);
         self.x2.design(HIGH_HZ, fs);
-        self.x2_low.design(HIGH_HZ, fs);
+        self.x2_low.allpass(HIGH_HZ, BUTTERWORTH_Q, fs);
     }
 
     fn reset(&mut self) {
@@ -248,6 +263,12 @@ impl Lane {
                 b.lowpass(f, qq, self.fs);
             }
         }
+    }
+
+    /// `process` would pass the audio through untouched (and change no
+    /// state): the caller may skip handing it a copy.
+    pub fn bypasses(&self, s: &Settings, fs: f64) -> bool {
+        fs == self.fs && !self.active && s.eq_flat() && s.filter_off()
     }
 
     /// Process `x` in place towards `s`. Returns false when it bypassed.
@@ -285,7 +306,7 @@ impl Lane {
         let want_knob = if s.filter_off() { 0.0 } else { s.filter as f64 };
         for chunk in x.chunks_mut(SUB) {
             // Glide the filter knob (≈ 20 ms to settle) and redesign.
-            self.knob += (want_knob - self.knob) * 0.35;
+            self.knob += (want_knob - self.knob) * self.glide;
             if (self.knob - want_knob).abs() < 1e-4 {
                 self.knob = want_knob;
             }
@@ -314,8 +335,7 @@ impl Lane {
                 let mut y = *v as f64;
                 let (lo, rest) = self.x1.split(y);
                 let (mid, hi) = self.x2.split(rest);
-                let (a, b) = self.x2_low.split(lo);
-                let lo = a + b;
+                let lo = self.x2_low.run(lo);
                 g[0] += dg[0];
                 g[1] += dg[1];
                 g[2] += dg[2];
@@ -339,6 +359,16 @@ impl Lane {
         }
         self.gain = target;
         true
+    }
+}
+
+/// The knob glide's per-chunk step: 0.35 per 64 frames at 48 kHz (≈ 20 ms
+/// to settle), the same time at any rate (it settled 2× faster at 96 kHz).
+fn knob_glide(fs: f64) -> f64 {
+    if fs == 48_000.0 {
+        0.35
+    } else {
+        1.0 - 0.65f64.powf(48_000.0 / fs.max(1.0))
     }
 }
 
@@ -518,5 +548,71 @@ mod tests {
                 "knob {k}: still passes near its cutoff ({worst:.2} dB)"
             );
         }
+    }
+
+    #[test]
+    fn the_low_band_all_pass_is_the_lr4_sum() {
+        // One all-pass biquad replaced the LP+HP pair that matched the low
+        // band's phase to the upper split: the same filter, to rounding.
+        for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            let mut pair = Lr4::default();
+            pair.design(HIGH_HZ, fs);
+            let mut ap = Biquad::default();
+            ap.allpass(HIGH_HZ, BUTTERWORTH_Q, fs);
+            let mut seed = 0x9e37_79b9u32;
+            let mut worst = 0.0f64;
+            for _ in 0..20_000 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let x = seed as f64 / u32::MAX as f64 * 2.0 - 1.0;
+                let (a, b) = pair.split(x);
+                worst = worst.max((a + b - ap.run(x)).abs());
+            }
+            assert!(worst < 1e-9, "{fs} Hz: differs by {worst:e}");
+        }
+    }
+
+    #[test]
+    fn the_filter_glides_in_the_same_time_at_any_rate() {
+        // Frames to settle the knob from 0 to 1, in milliseconds.
+        let settle_ms = |fs: f64| {
+            let mut lane = Lane::default();
+            let s = Settings {
+                filter: 1.0,
+                ..Default::default()
+            };
+            let mut x = vec![0.0f32; SUB];
+            let mut chunks = 0;
+            while (lane.knob - 1.0).abs() > 1e-3 {
+                lane.process(&mut x, &s, fs);
+                chunks += 1;
+            }
+            (chunks * SUB) as f64 / fs * 1000.0
+        };
+        let base = settle_ms(48_000.0);
+        assert!((10.0..40.0).contains(&base), "{base} ms at 48 kHz");
+        for fs in [44_100.0, 96_000.0, 192_000.0] {
+            let t = settle_ms(fs);
+            assert!((t - base).abs() < base * 0.15, "{t} ms at {fs} vs {base} ms at 48 kHz");
+        }
+    }
+
+    #[test]
+    fn a_flat_idle_lane_says_it_bypasses() {
+        let mut lane = Lane::default();
+        let flat = Settings::default();
+        let mut x = vec![0.5f32; 64];
+        assert!(!lane.process(&mut x, &flat, FS));
+        assert!(lane.bypasses(&flat, FS));
+        assert!(!lane.bypasses(&flat, 96_000.0), "a new rate must design first");
+        let cut = Settings {
+            low: 0.0,
+            ..Default::default()
+        };
+        assert!(!lane.bypasses(&cut, FS));
+        assert!(lane.process(&mut x, &cut, FS));
+        // Back to flat: it still ramps out once before it bypasses again.
+        assert!(!lane.bypasses(&flat, FS));
     }
 }

@@ -47,6 +47,7 @@ Column {
   readonly property string bin: "@PATCH_BIN@"
   readonly property string closeHelper: "@PATCH_CLOSE@"
   property string pendingLayout: ""
+  property var queuedLayoutCmd: null
 
   property bool engine: false
   property string preset: ""
@@ -109,10 +110,26 @@ Column {
     if (!outputProc.running) outputProc.running = true
   }
 
+  // Strip angle brackets, ampersands and control chars before dynamic names
+  // reach Qt tooltips (which otherwise auto-detect rich-text markup).
+  function plainTooltip(value) {
+    var text = String(value === undefined || value === null ? "" : value)
+    var out = ""
+    for (var i = 0; i < text.length && out.length < 240; i++) {
+      var ch = text.charAt(i)
+      var code = text.charCodeAt(i)
+      if (ch === "<" || ch === ">" || ch === "&" || code < 32 || code === 127) out += " "
+      else out += ch
+    }
+    return out.replace(/\s+/g, " ").trim()
+  }
+
   function closeAllThen(layoutId) {
-    if (closeAllProc.running) return
+    // Keep the latest layout pick if a close is already in flight instead of
+    // dropping the click.
     patch.pendingLayout = layoutId || ""
     patch.message = ""
+    if (closeAllProc.running) return
     closeAllProc.running = true
   }
 
@@ -318,11 +335,19 @@ Column {
       patch.message = code === 0 ? String(layoutOut.text || "").trim() : err
       if (code === 0) patch.naming = false
       patch.refresh()
+      if (patch.queuedLayoutCmd !== null) {
+        var nextArgs = patch.queuedLayoutCmd
+        patch.queuedLayoutCmd = null
+        patch.layoutCommand(nextArgs)
+      }
     }
   }
 
   function layoutCommand(args) {
-    if (layoutProc.running) return
+    if (layoutProc.running) {
+      patch.queuedLayoutCmd = args
+      return
+    }
     patch.message = ""
     layoutProc.command = [patch.bin, "layout"].concat(args)
     layoutProc.running = true
@@ -494,7 +519,7 @@ Column {
               foreground: patch.ink
               fontFamily: patch.face
               bordered: true
-              tooltipText: asking ? "Click again to " + modelData.label.toLowerCase() : ""
+              tooltipText: asking ? patch.plainTooltip("Click again to " + modelData.label.toLowerCase()) : ""
               onClicked: patch.act(nowRow.row.id, modelData)
             }
           }
@@ -517,7 +542,7 @@ Column {
             foreground: patch.ink
             fontFamily: patch.face
             bordered: true
-            tooltipText: "Open " + modelData.label
+            tooltipText: patch.plainTooltip("Open " + modelData.label)
             onClicked: patch.openUnit(modelData.id)
           }
         }
@@ -562,7 +587,7 @@ Column {
           foreground: patch.ink
           fontFamily: patch.face
           bordered: true
-          tooltipText: modelData.detail || ""
+          tooltipText: patch.plainTooltip(modelData.detail || "")
           onClicked: patch.openUnit(modelData.id)
         }
       }
@@ -652,7 +677,7 @@ Column {
           foreground: patch.ink
           fontFamily: patch.face
           bordered: true
-          tooltipText: "Go to " + modelData.label
+          tooltipText: patch.plainTooltip("Go to " + modelData.label)
           onClicked: patch.openUnit(modelData.id)
         }
       }
@@ -701,7 +726,7 @@ Column {
         foreground: patch.ink
         fontFamily: patch.face
         bordered: true
-        tooltipText: "Save the windows as they are now over " + patch.layoutName
+        tooltipText: patch.plainTooltip("Save the windows as they are now over " + patch.layoutName)
         onClicked: patch.layoutCommand(["save"])
       }
 
@@ -712,7 +737,7 @@ Column {
         foreground: patch.ink
         fontFamily: patch.face
         bordered: true
-        tooltipText: patch.layoutCustom ? "Save the windows as they are now as a new layout" : patch.layoutName + " is built in: save your arrangement under its own name"
+        tooltipText: patch.layoutCustom ? "Save the windows as they are now as a new layout" : patch.plainTooltip(patch.layoutName + " is built in: save your arrangement under its own name")
         onClicked: patch.startNaming()
       }
 
@@ -724,7 +749,7 @@ Column {
         foreground: patch.ink
         fontFamily: patch.face
         bordered: true
-        tooltipText: "Delete " + patch.layoutName + " · its windows stay open"
+        tooltipText: patch.plainTooltip("Delete " + patch.layoutName + " · its windows stay open")
         onClicked: patch.layoutCommand(["delete", patch.layout])
       }
     }
@@ -813,7 +838,7 @@ Column {
         foreground: patch.ink
         fontFamily: patch.face
         bordered: true
-        tooltipText: modelData.kind === "layout" ? "Open the layout " + modelData.label + " (closes the Patch windows on screen)" : "Open " + modelData.label
+        tooltipText: patch.plainTooltip(modelData.kind === "layout" ? "Open the layout " + modelData.label + " (closes the Patch windows on screen)" : "Open " + modelData.label)
         onClicked: patch.choose(modelData)
       }
     }
@@ -859,7 +884,7 @@ Column {
         fontFamily: patch.face
         bordered: true
         active: patch.layout === modelData.id
-        tooltipText: (modelData.custom ? "Your layout · " : "") + "Open " + modelData.label + " (closes the Patch windows on screen)"
+        tooltipText: patch.plainTooltip((modelData.custom ? "Your layout · " : "") + "Open " + modelData.label + " (closes the Patch windows on screen)")
         onClicked: patch.loadLayout(modelData.id)
       }
     }
@@ -911,7 +936,7 @@ Column {
         fontFamily: patch.face
         bordered: true
         active: patch.layout === modelData.id
-        tooltipText: (modelData.custom ? "Your layout · " : "") + "Open " + modelData.label + " (closes the Patch windows on screen)"
+        tooltipText: patch.plainTooltip((modelData.custom ? "Your layout · " : "") + "Open " + modelData.label + " (closes the Patch windows on screen)")
         onClicked: patch.loadLayout(modelData.id)
       }
     }

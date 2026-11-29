@@ -191,7 +191,17 @@ pub struct MixStyle {
     pub play_percent: u8,
     /// Which tracks get stems prepared by themselves (not part of a style).
     pub stem_prep: StemPrep,
+    /// REPEATS: minutes a played track stays away before the Auto Mix may
+    /// bring it back in the same set (0 = never in this set). Once every
+    /// track has played, the set starts over from the one played longest
+    /// ago (the user, 2026-11-29). Not part of a style.
+    pub repeat_gap_min: u16,
 }
+
+/// REPEATS' choices, minutes (0 = never in this set).
+pub const REPEAT_GAPS: [u16; 5] = [30, 60, 120, 240, 0];
+/// REPEATS by default: two hours (the user, 2026-11-29).
+pub const DEFAULT_REPEAT_GAP_MIN: u16 = 120;
 
 impl Default for MixStyle {
     fn default() -> Self {
@@ -218,6 +228,7 @@ impl MixStyle {
             prefer_stems: true,
             play_percent: 100,
             stem_prep: StemPrep::Auto,
+            repeat_gap_min: DEFAULT_REPEAT_GAP_MIN,
         }
     }
 
@@ -228,6 +239,7 @@ impl MixStyle {
             prefer_stems: self.prefer_stems,
             play_percent: self.play_percent,
             stem_prep: self.stem_prep,
+            repeat_gap_min: self.repeat_gap_min,
             ..MixStyle::preset(style)
         };
     }
@@ -292,6 +304,13 @@ impl MixStyle {
                 .ok_or_else(|| format!("play_percent is {MIN_PLAY_PERCENT}–100"))?;
             next.play_percent = p as u8;
         }
+        if let Some(v) = req.get("repeat_gap_min").filter(|v| !v.is_null()) {
+            next.repeat_gap_min = v
+                .as_u64()
+                .and_then(|m| u16::try_from(m).ok())
+                .filter(|m| REPEAT_GAPS.contains(m))
+                .ok_or("repeat_gap_min is 30, 60, 120, 240 or 0 (never in this set)")?;
+        }
         *self = next;
         Ok(())
     }
@@ -338,6 +357,7 @@ impl MixStyle {
             "prefer_stems": self.prefer_stems,
             "play_percent": self.play_percent,
             "stem_prep": self.stem_prep.id(),
+            "repeat_gap_min": self.repeat_gap_min,
             "stem_preps": StemPrep::ALL.iter().map(|p| json!({
                 "id": p.id(), "label": p.label(), "about": p.about(),
             })).collect::<Vec<_>>(),
@@ -458,6 +478,21 @@ mod tests {
         assert_eq!(on(Style::Adventurous), 4);
         assert_eq!(MixStyle::preset(Style::Adventurous).reach(), Reach::Full);
         assert_eq!(MixStyle::preset(Style::Balanced).reach(), Reach::Gentle);
+    }
+
+    #[test]
+    fn repeats_default_to_two_hours_and_outlast_a_style_change() {
+        let mut m = MixStyle::default();
+        assert_eq!(m.repeat_gap_min, 120);
+        m.apply(&json!({"repeat_gap_min": 0})).unwrap();
+        m.apply(&json!({"style": "adventurous"})).unwrap();
+        assert_eq!(m.repeat_gap_min, 0, "a style keeps REPEATS");
+        for bad in [json!({"repeat_gap_min": 45}), json!({"repeat_gap_min": "often"})] {
+            assert!(m.apply(&bad).is_err(), "{bad}");
+        }
+        // A saved session from before REPEATS reads the default.
+        let old: MixStyle = serde_json::from_value(json!({"style": "plain"})).unwrap();
+        assert_eq!(old.repeat_gap_min, 120);
     }
 
     #[test]

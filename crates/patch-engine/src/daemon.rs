@@ -1330,7 +1330,11 @@ fn handle(s: &Shared, req: &Value) -> Result<Value, String> {
         // DJ window reads it up to 20 times a second, and the whole mixer
         // state with every deck's status cost the engine 2 ms a read.
         "plan_state" => Ok(plan_json(s)),
-        "plan_cancel" => Ok(json!({"cancelled": drop_plan(s, "cancelled")})),
+        "plan_cancel" => Ok(json!({"cancelled": if req["settle"].as_bool() == Some(true) {
+            drop_plan_settled(s, req["why"].as_str().unwrap_or("cancelled"))
+        } else {
+            drop_plan(s, "cancelled")
+        }})),
         // {"op":"fx","channel":"deck-a","kind"?|"chain"?,"on"?,"beats"?,"depth"?}
         // `kind` sets one effect; `chain` (1–3 names) sets a chain.
         "fx" => op_fx(s, req),

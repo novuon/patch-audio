@@ -92,12 +92,18 @@ pub struct MockAudioProvider {
     strips: Vec<Strip>,
     /// Re-patched targets: source → destination.
     patched: Vec<(NodeId, NodeId)>,
+    /// Removed optional edges (e.g. Cue or auxiliary routes).
+    disconnected: Vec<(String, String)>,
     /// The device the main output plays to.
     main_out: NodeId,
     /// Advanced Mixer knobs per strip (the master has none).
     controls: std::collections::HashMap<String, StripControls>,
     active_preset: Option<&'static str>,
     xruns: u32,
+    midi: MidiGraph,
+    next_midi_link_id: u64,
+    virtuals: Vec<VirtualDevice>,
+    next_virtual_id: u64,
 }
 
 impl Default for MockAudioProvider {
@@ -133,6 +139,7 @@ impl Default for MockAudioProvider {
         let mut provider = MockAudioProvider {
             strips,
             patched: vec![],
+            disconnected: vec![],
             main_out: "speakers",
             controls: {
                 let sends = |a1: Option<f32>, f1: Option<f32>| {
@@ -156,6 +163,59 @@ impl Default for MockAudioProvider {
             },
             active_preset: Some("studio"),
             xruns: 0,
+            midi: MidiGraph {
+                nodes: vec![
+                    MidiNode {
+                        id: "midi-mock-1".into(),
+                        name: "16:Scarlett 18i20 MIDI".into(),
+                        label: "Scarlett 18i20 MIDI".into(),
+                        inputs: vec![MidiPort {
+                            id: 901,
+                            name: "Midi-Bridge:Scarlett 18i20 MIDI:playback_0".into(),
+                            label: "MIDI Out".into(),
+                        }],
+                        outputs: vec![MidiPort {
+                            id: 902,
+                            name: "Midi-Bridge:Scarlett 18i20 MIDI:capture_0".into(),
+                            label: "MIDI In".into(),
+                        }],
+                    },
+                    MidiNode {
+                        id: "midi-mock-2".into(),
+                        name: "14:Midi Through".into(),
+                        label: "Midi Through".into(),
+                        inputs: vec![MidiPort {
+                            id: 903,
+                            name: "Midi-Bridge:Midi Through:playback_0".into(),
+                            label: "Port-0".into(),
+                        }],
+                        outputs: vec![MidiPort {
+                            id: 904,
+                            name: "Midi-Bridge:Midi Through:capture_0".into(),
+                            label: "Port-0".into(),
+                        }],
+                    },
+                    MidiNode {
+                        id: "midi-mock-3".into(),
+                        name: "Synth Rack".into(),
+                        label: "Synth Rack".into(),
+                        inputs: vec![MidiPort {
+                            id: 905,
+                            name: "synth-rack:midi_in".into(),
+                            label: "Clock + Notes".into(),
+                        }],
+                        outputs: vec![],
+                    },
+                ],
+                links: vec![MidiLink {
+                    id: 950,
+                    out_port: 902,
+                    in_port: 905,
+                }],
+            },
+            next_midi_link_id: 951,
+            virtuals: vec![],
+            next_virtual_id: 9900,
         };
         if remote {
             let none = Some(std::array::from_fn(|i| Send { db: None, pre: i < 2 }));
@@ -455,6 +515,12 @@ impl AudioProvider for MockAudioProvider {
                 channels: ch,
             });
         }
+        routes.retain(|r| {
+            !self
+                .disconnected
+                .iter()
+                .any(|(f, t)| f == r.from && t == r.to)
+        });
         routes
     }
 
@@ -667,6 +733,109 @@ impl AudioProvider for MockAudioProvider {
 
     fn active_preset(&self) -> Option<&'static str> {
         self.active_preset
+    }
+
+    fn edge_removable(&self, from: &str, _to: &str) -> bool {
+        // As the real provider: only a bus's own output (Cue, AUX 1/2) is
+        // removed from the Router; the signal path is patched, not cut.
+        matches!(from, "cue" | "aux1" | "aux2")
+    }
+
+    fn disconnect(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if !self.edge_removable(from, to) {
+            return Err("Main output cannot be disconnected directly".into());
+        }
+        self.patched.retain(|(f, t)| !(*f == from && *t == to));
+        if !self
+            .disconnected
+            .iter()
+            .any(|(f, t)| f == from && t == to)
+        {
+            self.disconnected.push((from.to_string(), to.to_string()));
+        }
+        Ok(())
+    }
+
+    fn midi_graph(&self) -> MidiGraph {
+        self.midi.clone()
+    }
+
+    fn connect_midi(&mut self, out_port: u64, in_port: u64) -> Result<(), String> {
+        if self
+            .midi
+            .links
+            .iter()
+            .any(|l| l.out_port == out_port && l.in_port == in_port)
+        {
+            return Ok(());
+        }
+        let has_out = self
+            .midi
+            .nodes
+            .iter()
+            .any(|n| n.outputs.iter().any(|p| p.id == out_port));
+        let has_in = self
+            .midi
+            .nodes
+            .iter()
+            .any(|n| n.inputs.iter().any(|p| p.id == in_port));
+        if !has_out || !has_in {
+            return Err("MIDI port not found".into());
+        }
+        let id = self.next_midi_link_id;
+        self.next_midi_link_id += 1;
+        self.midi.links.push(MidiLink {
+            id,
+            out_port,
+            in_port,
+        });
+        Ok(())
+    }
+
+    fn disconnect_midi(&mut self, link_id: u64) -> Result<(), String> {
+        let before = self.midi.links.len();
+        self.midi.links.retain(|l| l.id != link_id);
+        if self.midi.links.len() == before {
+            return Err("MIDI link not found".into());
+        }
+        Ok(())
+    }
+
+    fn virtual_devices(&self) -> Vec<VirtualDevice> {
+        self.virtuals.clone()
+    }
+
+    fn create_virtual_device(
+        &mut self,
+        kind: VirtualKind,
+        label: Option<&str>,
+    ) -> Result<VirtualDevice, String> {
+        let id = self.next_virtual_id;
+        self.next_virtual_id += 1;
+        let base = label.unwrap_or(match kind {
+            VirtualKind::Sink => "sink",
+            VirtualKind::Source => "source",
+        });
+        let dev = VirtualDevice {
+            id,
+            name: format!("pv_{base}_{id:04x}"),
+            label: match kind {
+                VirtualKind::Sink => format!("Virtual Sink ({base})"),
+                VirtualKind::Source => format!("Virtual Source ({base})"),
+            },
+            kind,
+        };
+        self.virtuals.push(dev.clone());
+        Ok(dev)
+    }
+
+    fn destroy_virtual_device(&mut self, node_id: u64) -> Result<(), String> {
+        let before = self.virtuals.len();
+        self.virtuals.retain(|v| v.id != node_id);
+        if self.virtuals.len() == before {
+            return Err("virtual device not found".into());
+        }
+        Ok(())
     }
 
     fn set_gain(&mut self, node: &str, db: f32) {

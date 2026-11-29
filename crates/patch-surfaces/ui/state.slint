@@ -19,9 +19,15 @@ export struct GNode {
     nest: bool,
     // First row of a device block. A rule sits above it when it is not on top.
     head: bool,
+    // PipeWire node id (> 0) when this node is a user-managed virtual device (`pv_*`).
+    virtual-id: int,
 }
 
 export struct GEdge {
+    from-id: string,
+    to-id: string,
+    from-name: string,
+    to-name: string,
     a-col: int,
     a-row: int,
     b-col: int,
@@ -29,6 +35,43 @@ export struct GEdge {
     channels: int,
     selected: bool,
     muted: bool,
+    removable: bool,
+}
+
+export struct GMidiPort {
+    id: int,
+    label: string,
+    full-name: string,
+    row: int,
+}
+
+export struct GMidiNode {
+    id: string,
+    label: string,
+    col: int,
+    x: float,
+    y: float,
+    height: float,
+    inputs: [GMidiPort],
+    outputs: [GMidiPort],
+}
+
+export struct GMidiEdge {
+    link-id: int,
+    out-port: int,
+    in-port: int,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    label: string,
+}
+
+export struct GVirtualItem {
+    id: int,
+    name: string,
+    label: string,
+    is-source: bool,
 }
 
 export struct StripItem {
@@ -184,6 +227,16 @@ export global AudioState {
     in property <[GNode]> nodes;
     in property <[GEdge]> edges;
     in property <[int]> col-rows: [6, 4, 5];
+    in property <string> graph-drag-hint: "Drop on a destination to patch";
+    in property <bool> graph-drag-valid: true;
+    // MIDI patchbay (PipeWire Midi/Bridge split per ALSA client)
+    in property <[GMidiNode]> midi-nodes;
+    in property <[GMidiEdge]> midi-edges;
+    in property <int> midi-count;
+    in property <float> midi-width: 900;
+    in property <float> midi-height: 440;
+    // User-managed virtual devices (`pv_*`)
+    in property <[GVirtualItem]> virtual-devices;
     // Mixer
     in property <[StripItem]> strips;
     // How the console spends the surface and where it pins its returns.
@@ -333,6 +386,16 @@ export global AudioState {
     callback voice-set(string, string, bool, float);
     // Graph drop: source id, column and row under the pointer.
     callback drop-at(string, int, int);
+    callback set-graph-dragging(bool);
+    callback drag-hover(string, int, int);
+    callback disconnect-edge(string, string);
+    callback connect-midi(int, int);
+    callback midi-hover(int, float, float);
+    callback midi-drop(int, float, float);
+    callback disconnect-midi(int);
+    callback refresh-graph();
+    callback create-virtual(string);
+    callback destroy-virtual(int);
     callback restore-routing();
     callback reset-loudness();
     // Meter timing: "OUTPUT · 221 ms · REPORTED · trim +0 ms".
