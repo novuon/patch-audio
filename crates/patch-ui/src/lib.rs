@@ -8,6 +8,7 @@ mod desktop;
 pub mod meter;
 mod omarchy;
 pub mod style;
+pub mod titlebar;
 
 pub use omarchy::{Palette, load_palette, theme_stamp};
 

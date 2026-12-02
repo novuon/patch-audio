@@ -319,8 +319,10 @@ Column {
         patch.launch(["layout", next])
         patch.launched()
       } else {
-        patch.message = String(closeAllOut.text || "Patch windows closed").trim()
+        // Done: the dropdown closes, as after any other action (the user,
+        // 2026-12-02). Only a failure keeps it open, to say what went wrong.
         patch.refresh()
+        patch.launched()
       }
     }
   }

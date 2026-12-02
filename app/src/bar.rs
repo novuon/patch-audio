@@ -451,6 +451,7 @@ fn install_as(refresh: bool) -> anyhow::Result<()> {
         Some(bin) => bin,
         None => invoked().unwrap_or(std::env::current_exe()?),
     };
+    write_update_hook(&exe)?;
     std::fs::write(
         dir.join("PatchSection.qml"),
         SECTION
@@ -578,7 +579,33 @@ fn install_as(refresh: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Omarchy's post-update hook: the widget is a copy of Omarchy's audio
+/// widget, so an Omarchy update that changes it (4.6 rc2, 2026-12-02: the
+/// copy was from 11-28) is taken into the copy then, not at Patch's next
+/// release. `bar refresh` leaves an unchanged widget alone.
+fn update_hook() -> PathBuf {
+    config().join("omarchy/hooks/post-update.d/omarchy-patch-bar.hook")
+}
+
+fn write_update_hook(exe: &Path) -> anyhow::Result<()> {
+    let path = update_hook();
+    let exe = exe.to_string_lossy().replace('\'', "'\\''");
+    let text = format!(
+        "#!/bin/bash\n# Patch: take Omarchy's updated audio widget into the bar's Patch widget\n# (written by `omarchy-patch bar install`, removed by `bar uninstall`).\n\
+         [[ -x '{exe}' ]] || exit 0\n'{exe}' bar refresh >/dev/null 2>&1 || true\n"
+    );
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(&path, text)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 pub fn uninstall() -> anyhow::Result<()> {
+    let _ = std::fs::remove_file(update_hook());
     let back = read_json(&state_file())
         .and_then(|s| s["replaced"].as_str().map(str::to_string))
         .unwrap_or_else(|| SOURCE.into());

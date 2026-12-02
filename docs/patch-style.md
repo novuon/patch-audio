@@ -40,6 +40,9 @@ Where it is drawn:
   62 % of its width, corners 22.5 %), installed to
   `share/icons/hicolor/scalable/apps/`; also the notifications' icon;
 * `themes/unlock.py`: the lock-screen logo of Patch Dark and Patch Light.
+* `crates/patch-ui/src/titlebar.rs`: the mark alone (no tile) on Omarchy's
+  window titlebars, in the Unit header's colours (the plug follows "Unit logo
+  follows theme accent", as the headers do).
 
 ## Colour (Patch Dark)
 

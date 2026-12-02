@@ -598,6 +598,11 @@ impl<U: HostedApp> Session<U> {
     fn watch_theme(&self) {
         let me = self.me.clone();
         let last = std::cell::Cell::new((patch_ui::theme_stamp(), patch_ui::style::stamp()));
+        // The titlebars' logo follows the theme and Settings · Style.
+        let titlebar = !crate::shot::active();
+        if titlebar {
+            patch_ui::titlebar::sync_in_background();
+        }
         self.theme_watch.start(
             slint::TimerMode::Repeated,
             Duration::from_millis(1500),
@@ -608,6 +613,9 @@ impl<U: HostedApp> Session<U> {
                     return;
                 }
                 last.set(stamp);
+                if titlebar {
+                    patch_ui::titlebar::sync_in_background();
+                }
                 if let Some(s) = me.upgrade() {
                     *s.palette.borrow_mut() = patch_ui::load_palette();
                     let styles = patch_ui::style::load();

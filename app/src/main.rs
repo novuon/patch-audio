@@ -458,6 +458,9 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         ["bar", "uninstall"] => return bar::uninstall(),
+        // After an Omarchy update (its post-update hook): the widget again
+        // from Omarchy's audio widget, when that changed.
+        ["bar", "refresh"] => return bar::refresh(),
         ["bar", "health", mode @ ("on" | "off")] => return bar::health(*mode == "on"),
         ["health"] => return bar::health_status(),
         // The actions on the dropdown's rows: pause or end a set, stop a take.
