@@ -1,14 +1,16 @@
-//! The broadcast's picture (RTMP): the live frames of a Patch window — the
-//! Performer or the Visualiser, UI and GPU stage as drawn — sent to the
-//! broadcast process, which paces them onto the audio clock. The encoder
-//! gets exactly 30 frames for every second of sound, whatever rate the
-//! window draws at, so picture and sound never drift apart; while no frame
-//! comes (the window is closed or not on screen) the picture is black.
+//! The broadcast's picture (RTMP / SRT): either the live frames of a Patch
+//! window — the Performer or the Visualiser, UI and GPU stage as drawn — or a
+//! Wayland monitor output (such as the headless `STREAM` display or `DP-1`),
+//! paced onto the audio clock. The encoder gets exact frames per second of
+//! sound, whatever rate the source draws at, so picture and sound never drift
+//! apart; while no frame comes (window closed or output offline) the picture
+//! is black.
 //!
 //! Window → broadcast, over `broadcast.picture.sock`: `PATCHVF1`, width and
 //! height (u32, little-endian), then frames of width × height × 4 bytes
-//! (R, G, B, unused; top row first). Broadcast → ffmpeg, over
-//! `broadcast.video.sock`: the paced frames, raw.
+//! (R, G, B, unused; top row first). Wayland capture feeds `SharedLatest`
+//! directly in-process. Broadcast → ffmpeg, over `broadcast.video.sock`: the
+//! paced frames, raw `rgb0`.
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -22,9 +24,80 @@ pub const HEIGHT: u32 = 720;
 pub const FPS: u32 = 30;
 pub const FRAME_BYTES: usize = WIDTH as usize * HEIGHT as usize * 4;
 const MAGIC: &[u8; 8] = b"PATCHVF1";
-/// A frame older than this is no longer the picture (the window stopped
-/// drawing): black instead of a frozen image.
+/// A frame older than this is no longer the picture (the window or output
+/// stopped drawing): black instead of a frozen image.
 const FRESH: Duration = Duration::from_millis(1500);
+
+/// Video output geometry, frame rate, and target bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl VideoSpec {
+    pub const P720_30: VideoSpec = VideoSpec {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrate_kbps: 4000,
+    };
+    pub const P720_60: VideoSpec = VideoSpec {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        bitrate_kbps: 4500,
+    };
+    pub const P1080_30: VideoSpec = VideoSpec {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        bitrate_kbps: 4500,
+    };
+    pub const P1080_60: VideoSpec = VideoSpec {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_kbps: 6000,
+    };
+
+    pub fn parse_preset(s: &str) -> Option<VideoSpec> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "720p30" | "720p" => Some(Self::P720_30),
+            "720p60" => Some(Self::P720_60),
+            "1080p30" => Some(Self::P1080_30),
+            "1080p60" | "1080p" => Some(Self::P1080_60),
+            _ => None,
+        }
+    }
+
+    pub fn preset_name(self) -> String {
+        match (self.width, self.height, self.fps) {
+            (1280, 720, 30) => "720p30".into(),
+            (1280, 720, 60) => "720p60".into(),
+            (1920, 1080, 30) => "1080p30".into(),
+            (1920, 1080, 60) => "1080p60".into(),
+            (w, h, f) => format!("{w}x{h}@{f}"),
+        }
+    }
+
+    pub fn frame_bytes(self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+
+    pub fn gop(self) -> u32 {
+        // Keyframe every 2 seconds (YouTube / Twitch / SRT standard).
+        self.fps.max(1) * 2
+    }
+}
+
+impl Default for VideoSpec {
+    fn default() -> Self {
+        Self::P720_30
+    }
+}
 
 /// Where a window sends its frames.
 pub fn picture_socket() -> PathBuf {
@@ -36,38 +109,72 @@ pub fn encoder_socket() -> PathBuf {
     patch_core::ipc::runtime_dir().join("broadcast.video.sock")
 }
 
-/// Which window's picture goes out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which picture goes out.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Picture {
     /// The Broadcast DJ display (`performer`): the audience picture.
     Performer,
     Visualiser,
+    /// A Wayland monitor output captured via `wlr-screencopy` (e.g. `STREAM`, `DP-1`).
+    Output(String),
 }
 
 impl Picture {
-    pub fn encode(self) -> &'static str {
+    pub fn encode(&self) -> String {
         match self {
-            Picture::Performer => "performer",
-            Picture::Visualiser => "visualiser",
+            Picture::Performer => "performer".into(),
+            Picture::Visualiser => "visualiser".into(),
+            Picture::Output(name) => format!("output:{name}"),
         }
     }
+
     pub fn parse(s: &str) -> Option<Picture> {
         match s {
             "performer" => Some(Picture::Performer),
             "visualiser" => Some(Picture::Visualiser),
-            _ => None,
+            other => {
+                let name = other.strip_prefix("output:")?;
+                if valid_output_name(name) {
+                    Some(Picture::Output(name.to_owned()))
+                } else {
+                    None
+                }
+            }
         }
     }
-    pub fn label(self) -> &'static str {
+
+    pub fn label(&self) -> String {
         match self {
-            Picture::Performer => "Performer",
-            Picture::Visualiser => "Visualiser",
+            Picture::Performer => "Performer".into(),
+            Picture::Visualiser => "Visualiser".into(),
+            Picture::Output(name) => format!("Display {name}"),
         }
     }
-    /// The surface whose window it is.
-    pub fn surface(self) -> &'static str {
-        self.encode()
+
+    /// The Patch window surface name, if this picture comes from a Patch window.
+    pub fn surface(&self) -> Option<&'static str> {
+        match self {
+            Picture::Performer => Some("performer"),
+            Picture::Visualiser => Some("visualiser"),
+            Picture::Output(_) => None,
+        }
     }
+
+    /// Default video geometry/FPS for this source.
+    pub fn default_spec(&self) -> VideoSpec {
+        match self {
+            Picture::Performer | Picture::Visualiser => VideoSpec::P720_30,
+            Picture::Output(_) => VideoSpec::P1080_60,
+        }
+    }
+}
+
+fn valid_output_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 // ---- window side ----------------------------------------------------------
@@ -167,7 +274,7 @@ fn send_frames(shared: &(Mutex<SinkSlot>, Condvar)) {
 
 // ---- broadcast side -------------------------------------------------------
 
-/// The newest frame a window sent, and when.
+/// The newest frame a source sent, and when.
 pub struct Latest {
     frame: Vec<u8>,
     at: Option<Instant>,
@@ -183,19 +290,48 @@ const TAKE_OVER: Duration = Duration::from_millis(500);
 pub type SharedLatest = Arc<Mutex<Latest>>;
 
 pub fn latest() -> SharedLatest {
-    Arc::new(Mutex::new(Latest { frame: vec![0; FRAME_BYTES], at: None, owner: 0 }))
+    latest_for(VideoSpec::P720_30)
 }
 
-/// A window is sending frames now.
+pub fn latest_for(spec: VideoSpec) -> SharedLatest {
+    Arc::new(Mutex::new(Latest {
+        frame: vec![0; spec.frame_bytes()],
+        at: None,
+        owner: 0,
+    }))
+}
+
+/// Push a captured `rgb0` frame directly into `latest` (used by in-process
+/// Wayland monitor capture). `frame` must match `latest`'s byte length.
+pub fn push_frame(latest: &SharedLatest, frame: &mut Vec<u8>) {
+    let mut l = latest.lock().unwrap();
+    if l.frame.len() == frame.len() {
+        std::mem::swap(&mut l.frame, frame);
+        l.at = Some(Instant::now());
+        l.owner = 1;
+    }
+}
+
+/// A source is sending frames now.
 pub fn is_fed(latest: &SharedLatest) -> bool {
     latest.lock().unwrap().at.is_some_and(|at| at.elapsed() < FRESH)
 }
 
-/// Take frames from windows on `listener` until `stop()`: one thread per
-/// connection; the window drawing keeps the picture.
+/// Take frames from windows on `listener` until `stop()` (default 720p).
 pub fn serve_pictures(
     listener: UnixListener,
     latest: SharedLatest,
+    stop: impl Fn() -> bool + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    serve_pictures_for(listener, latest, VideoSpec::P720_30, stop)
+}
+
+/// Take frames from windows on `listener` until `stop()`: one thread per
+/// connection; the window drawing keeps the picture.
+pub fn serve_pictures_for(
+    listener: UnixListener,
+    latest: SharedLatest,
+    spec: VideoSpec,
     stop: impl Fn() -> bool + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     listener.set_nonblocking(true)?;
@@ -210,7 +346,7 @@ pub fn serve_pictures(
                         let (id, latest) = (next, latest.clone());
                         let _ = std::thread::Builder::new()
                             .name("patch-bc-frames".into())
-                            .spawn(move || take_frames(conn, id, &latest));
+                            .spawn(move || take_frames(conn, id, &latest, spec));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50))
@@ -221,17 +357,17 @@ pub fn serve_pictures(
         })
 }
 
-fn take_frames(mut conn: UnixStream, id: u64, latest: &SharedLatest) {
+fn take_frames(mut conn: UnixStream, id: u64, latest: &SharedLatest, spec: VideoSpec) {
     let _ = conn.set_nonblocking(false);
     let mut head = [0u8; 16];
     if conn.read_exact(&mut head).is_err()
         || &head[..8] != MAGIC
-        || u32::from_le_bytes(head[8..12].try_into().unwrap()) != WIDTH
-        || u32::from_le_bytes(head[12..16].try_into().unwrap()) != HEIGHT
+        || u32::from_le_bytes(head[8..12].try_into().unwrap()) != spec.width
+        || u32::from_le_bytes(head[12..16].try_into().unwrap()) != spec.height
     {
         return;
     }
-    let mut frame = vec![0u8; FRAME_BYTES];
+    let mut frame = vec![0u8; spec.frame_bytes()];
     while conn.read_exact(&mut frame).is_ok() {
         let mut l = latest.lock().unwrap();
         let free = l.at.is_none_or(|at| at.elapsed() >= TAKE_OVER);
@@ -243,13 +379,26 @@ fn take_frames(mut conn: UnixStream, id: u64, latest: &SharedLatest) {
     }
 }
 
-/// Feed ffmpeg's video input until `stop()`: each encoder connects to
-/// `listener` once; from then on it gets one frame per 1/30 s of the audio
-/// it has been given (`audio_frames`, counted from its start, at `rate`),
-/// one frame ahead — the newest picture, or black when there is none.
+/// Feed ffmpeg's video input until `stop()` (default 720p30).
 pub fn pace(
     listener: UnixListener,
     latest: SharedLatest,
+    audio_frames: Arc<AtomicU64>,
+    rate: u32,
+    sent: Arc<AtomicU64>,
+    stop: impl Fn() -> bool + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    pace_for(listener, latest, VideoSpec::P720_30, audio_frames, rate, sent, stop)
+}
+
+/// Feed ffmpeg's video input until `stop()`: each encoder connects to
+/// `listener` once; from then on it gets one frame per 1/fps s of the audio
+/// it has been given (`audio_frames`, counted from its start, at `rate`),
+/// one frame ahead — the newest picture, or black when there is none.
+pub fn pace_for(
+    listener: UnixListener,
+    latest: SharedLatest,
+    spec: VideoSpec,
     audio_frames: Arc<AtomicU64>,
     rate: u32,
     sent: Arc<AtomicU64>,
@@ -259,9 +408,14 @@ pub fn pace(
     std::thread::Builder::new()
         .name("patch-bc-video".into())
         .spawn(move || {
-            let black = vec![0u8; FRAME_BYTES];
+            let black = vec![0u8; spec.frame_bytes()];
             let mut conn: Option<UnixStream> = None;
             let mut written = 0u64;
+            let poll_sleep = if spec.fps >= 50 {
+                Duration::from_millis(3)
+            } else {
+                Duration::from_millis(5)
+            };
             while !stop() {
                 if let Ok((c, _)) = listener.accept() {
                     // A new encoder (a reconnect): its own count from 0.
@@ -273,9 +427,9 @@ pub fn pace(
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
                 };
-                let due = frames_due(audio_frames.load(Ordering::Relaxed), rate);
+                let due = frames_due_at(audio_frames.load(Ordering::Relaxed), rate, spec.fps);
                 if written >= due {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(poll_sleep);
                     continue;
                 }
                 let ok = {
@@ -293,10 +447,10 @@ pub fn pace(
         })
 }
 
-/// Video frames owed for `audio` frames of sound at `rate`: 30 per second,
-/// one ahead (the muxer never waits for a picture).
-fn frames_due(audio: u64, rate: u32) -> u64 {
-    audio * FPS as u64 / rate.max(1) as u64 + 1
+/// Video frames owed for `audio` frames of sound at `rate` and `fps`:
+/// exact `fps` per second, one ahead (the muxer never waits for a picture).
+pub fn frames_due_at(audio: u64, rate: u32, fps: u32) -> u64 {
+    audio * fps.max(1) as u64 / rate.max(1) as u64 + 1
 }
 
 #[cfg(test)]
@@ -304,12 +458,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thirty_frames_for_every_second_of_sound() {
-        assert_eq!(frames_due(0, 48_000), 1);
-        assert_eq!(frames_due(48_000, 48_000), 31);
-        assert_eq!(frames_due(44_100 * 60, 44_100), 30 * 60 + 1);
-        // An hour stays exact: no drift from rounding.
-        assert_eq!(frames_due(48_000 * 3600, 48_000), 30 * 3600 + 1);
+    fn frames_due_stays_exact_at_30_and_60_fps() {
+        assert_eq!(frames_due_at(0, 48_000, 30), 1);
+        assert_eq!(frames_due_at(48_000, 48_000, 30), 31);
+        assert_eq!(frames_due_at(44_100 * 60, 44_100, 30), 30 * 60 + 1);
+        assert_eq!(frames_due_at(48_000 * 3600, 48_000, 30), 30 * 3600 + 1);
+        assert_eq!(frames_due_at(48_000, 48_000, 60), 61);
+        assert_eq!(frames_due_at(48_000 * 3600, 48_000, 60), 60 * 3600 + 1);
+    }
+
+    #[test]
+    fn picture_and_presets_round_trip() {
+        for p in [
+            Picture::Performer,
+            Picture::Visualiser,
+            Picture::Output("STREAM".into()),
+            Picture::Output("DP-1".into()),
+        ] {
+            assert_eq!(Picture::parse(&p.encode()), Some(p));
+        }
+        assert_eq!(Picture::parse("output:"), None);
+        assert_eq!(Picture::parse("output:../bad"), None);
+        assert_eq!(VideoSpec::parse_preset("1080p60"), Some(VideoSpec::P1080_60));
+        assert_eq!(VideoSpec::parse_preset("720p30"), Some(VideoSpec::P720_30));
+        assert_eq!(VideoSpec::P1080_60.gop(), 120);
+        assert_eq!(VideoSpec::P720_30.gop(), 60);
     }
 
     #[test]
@@ -369,7 +542,7 @@ mod tests {
         head.extend(640u32.to_le_bytes());
         head.extend(360u32.to_le_bytes());
         a.write_all(&head).unwrap();
-        take_frames(b, 1, &latest);
+        take_frames(b, 1, &latest, VideoSpec::P720_30);
         assert!(!is_fed(&latest));
     }
 }

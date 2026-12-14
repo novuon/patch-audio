@@ -601,6 +601,12 @@ fn remote_links(sink: &str, channel: &str) -> Vec<(String, String)> {
         .to_vec()
 }
 
+/// Keep the current path until both monitor ports feed the mixer. A new
+/// null sink appears in pactl before the link keeper has wired its monitor.
+fn stereo_ready(sink: &str, channel: &str, have: &HashSet<(String, String)>) -> bool {
+    remote_links(sink, channel).iter().all(|pair| have.contains(pair))
+}
+
 /// A capture source's ports onto a channel's two inputs: its left and right,
 /// or its one port (a mono mic) onto both.
 fn mic_links(ports: &[String], channel: &str) -> Vec<(String, String)> {
@@ -926,6 +932,36 @@ impl Links {
             self.save_deck_lines();
             self.recheck = self.recheck.max(2);
         }
+    }
+
+    fn ready_to_move(&mut self, sink: &str) -> bool {
+        let Some(lane) = sink.strip_prefix("patch.").filter(|c| c.starts_with("stream-")) else {
+            return true;
+        };
+        // A remote voice deliberately bypasses its own strip.
+        let channel = self.mics.iter().find_map(|(mic, src)| {
+            (remote_lane(src, &self.stream_lanes, &self.apps).as_deref() == Some(lane))
+                .then_some(mic.as_str())
+        }).unwrap_or(lane);
+        let have = links();
+        if stereo_ready(sink, channel, &have) {
+            return true;
+        }
+        // Wire idle lanes before moving the stream. Remote mic routing
+        // must first remove any previous source in the normal mic pass.
+        if channel == lane {
+            for (from, to) in remote_links(sink, channel) {
+                if !have.contains(&(from.clone(), to.clone())) {
+                    let _ = run(&["pw-link", &from, &to]);
+                }
+            }
+            if stereo_ready(sink, channel, &links()) {
+                return true;
+            }
+        }
+        // Retry after the normal wiring pass with the old path intact.
+        self.recheck = self.recheck.max(2);
+        false
     }
 
     fn normalize_native(&mut self, st: &AppStream, target: &str) {
@@ -1733,6 +1769,7 @@ impl Links {
                 let target = self.stream_sink(st).or_else(|| self.apps.iter()
                     .find(|(_, app)| is_app(st, app)).map(|(ch, _)| format!("patch.{ch}")));
                 if let Some(sink) = target && st.sink != sink && all.iter().any(|(n, _)| *n == sink)
+                    && self.ready_to_move(&sink)
                     && run(&["pactl", "move-sink-input", &st.index.to_string(), &sink]).is_some()
                 { self.recheck = self.recheck.max(2); self.normalize_native(st, &sink); }
             }
@@ -2050,6 +2087,7 @@ impl Links {
             for st in streams.iter().filter(|st| st.sink != "patch.system-sounds") {
                 let target = self.stream_sink(st).unwrap_or_else(|| stream_destination(&st.app, &self.apps));
                 if st.sink != target && all.iter().any(|(n, _)| *n == target)
+                    && self.ready_to_move(&target)
                     && run(&["pactl", "move-sink-input", &st.index.to_string(), &target]).is_some()
                 { self.recheck = self.recheck.max(2); self.normalize_native(st, &target); }
             }
@@ -2132,6 +2170,20 @@ fn save_cue_target(sink: Option<&str>) {
 #[cfg(test)]
 mod volume_tests {
     use super::*;
+
+    #[test]
+    fn new_stream_waits_for_both_sides_of_the_correct_strip() {
+        let sink = "patch.stream-1";
+        let pair = remote_links(sink, "stream-1");
+        let mut have = HashSet::new();
+        assert!(!stereo_ready(sink, "stream-1", &have));
+        have.insert(pair[0].clone());
+        have.insert(remote_links(sink, "mic-1")[1].clone());
+        assert!(!stereo_ready(sink, "stream-1", &have));
+        have.insert(pair[1].clone());
+        assert!(stereo_ready(sink, "stream-1", &have));
+        assert!(!stereo_ready(sink, "mic-1", &have));
+    }
 
     #[test]
     fn sinks_parse_names_and_rates() {

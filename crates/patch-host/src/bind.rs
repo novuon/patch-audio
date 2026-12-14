@@ -229,6 +229,13 @@ macro_rules! surface_window {
                     h.upgrade().is_some_and(|h| h.key(&s, &text, ctrl, shift))
                 });
             }
+            fn set_bare(&self, bare: bool) {
+                use $crate::slint::ComponentHandle as _;
+                let g = self.global::<Host>();
+                if g.get_bare() != bare {
+                    g.set_bare(bare);
+                }
+            }
             fn set_size_note(&self, note: &str) {
                 use $crate::slint::ComponentHandle as _;
                 let g = self.global::<Host>();

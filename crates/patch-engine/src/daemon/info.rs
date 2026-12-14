@@ -2,6 +2,34 @@
 
 use super::*;
 
+pub(super) fn deck_buffers(p: &Params, mode: Option<&str>) -> Result<Value, String> {
+    let responsive = match mode {
+        Some("standard") => Some(false),
+        Some("responsive") => Some(true),
+        None => None,
+        _ => return Err("deck-buffer expects standard or responsive".into()),
+    };
+    Ok(Value::Array(p.decks.iter().enumerate().map(|(index, deck)| {
+        if let Some(on) = responsive {
+            deck.set_responsive(on);
+        }
+        let rate = deck.rate.load(Ordering::Relaxed);
+        json!({"deck": (b'a' + index as u8) as char, "mode": deck.buffer_mode(),
+               "target_frames": deck.render_target(rate), "rate": rate})
+    }).collect()))
+}
+
+#[test]
+fn invalid_buffer_request_does_not_change_any_deck() {
+    let params = Params::new(&["deck-a", "deck-b"]);
+    assert_eq!(deck_buffers(&params, None).unwrap()[0]["mode"], "standard");
+    let short = deck_buffers(&params, Some("responsive")).unwrap();
+    assert_eq!(short[1]["mode"], "responsive");
+    assert!(deck_buffers(&params, Some("0")).is_err());
+    assert_eq!(deck_buffers(&params, None).unwrap(), short);
+    assert_eq!(deck_buffers(&params, Some("standard")).unwrap()[1]["mode"], "standard");
+}
+
 pub(super) fn op_status(s: &Shared, _req: &Value) -> Result<Value, String> {
     let p = &*s.params;
         // Take an owned graph snapshot and release the route lock before
@@ -101,6 +129,7 @@ pub(super) fn op_status(s: &Shared, _req: &Value) -> Result<Value, String> {
             "cost_avg_ns": avg,
             "cost_max_ns": max,
             "timing": timing,
+            "deck_buffers": deck_buffers(p, None)?,
             "load_avg": load(avg),
             "load_max": load(max),
             "pid": std::process::id(),

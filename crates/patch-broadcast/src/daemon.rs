@@ -9,7 +9,9 @@
 //! is written beside the socket (`broadcast.result.json`), so a broadcast
 //! that failed with no window open still says why.
 
-use crate::video::{self, Picture};
+use crate::relay;
+use crate::video::{self, Picture, VideoSpec};
+use crate::wayland;
 use patch_meter::stats;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -69,6 +71,8 @@ pub enum Kind {
     Icecast,
     /// An RTMP endpoint (YouTube, Twitch, a local nginx-rtmp).
     Rtmp,
+    /// An SRT endpoint (`srt://host:port`) for low-latency streaming.
+    Srt,
     /// A file or HLS folder on this machine.
     File,
 }
@@ -78,6 +82,7 @@ impl Kind {
         match self {
             Kind::Icecast => "icecast",
             Kind::Rtmp => "rtmp",
+            Kind::Srt => "srt",
             Kind::File => "file",
         }
     }
@@ -85,6 +90,7 @@ impl Kind {
         match self {
             Kind::Icecast => "Icecast",
             Kind::Rtmp => "RTMP",
+            Kind::Srt => "SRT",
             Kind::File => "File",
         }
     }
@@ -92,6 +98,7 @@ impl Kind {
         Some(match s {
             "icecast" => Kind::Icecast,
             "rtmp" => Kind::Rtmp,
+            "srt" => Kind::Srt,
             "file" => Kind::File,
             _ => return None,
         })
@@ -140,17 +147,19 @@ pub struct Config {
     pub mount: String,
     pub user: String,
     pub password: String,
-    /// The RTMP stream key, added to `target` as its last path segment
-    /// (empty: `target` is the whole ingest URL, key included).
+    /// The RTMP stream key (added to `target` as its last path segment), or
+    /// the SRT passphrase (added as `passphrase=...` query parameter).
     pub key: String,
     pub codec: Codec,
     pub bitrate_kbps: u32,
     pub rate: u32,
     pub channels: u16,
     pub name: String,
-    /// The picture an RTMP stream carries (YouTube and Twitch need one);
-    /// `None`: audio only. Never for Icecast or a file.
+    /// The picture an RTMP or SRT stream carries; `None`: audio only. Never
+    /// for Icecast or a file.
     pub picture: Option<Picture>,
+    /// Explicit video resolution/FPS/bitrate; `None` uses `picture.default_spec()`.
+    pub video: Option<VideoSpec>,
 }
 
 /// How the picture is coded: NVIDIA's encoder when this machine has one
@@ -203,28 +212,34 @@ impl VideoEncoder {
         }
     }
 
-    /// Live H.264 at 1280×720, 30 fps: 4 Mb/s constant rate, a keyframe
-    /// every 2 s (YouTube and Twitch ask for ≤ 2–4 s), no lookahead delay.
-    fn args(self) -> Vec<String> {
-        let mut a: Vec<&str> = match self {
+    /// Live H.264 at `spec` resolution and FPS: constant rate, a keyframe
+    /// every 2 s (YouTube, Twitch and SRT ask for ≤ 2–4 s), no lookahead delay.
+    fn args(self, spec: VideoSpec) -> Vec<String> {
+        let gop = spec.gop().to_string();
+        let br = format!("{}k", spec.bitrate_kbps.max(500));
+        let buf = format!("{}k", spec.bitrate_kbps.max(500) * 2);
+        let mut a: Vec<String> = match self {
             VideoEncoder::Nvenc => vec![
-                "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "ll", "-rc", "cbr",
+                "-c:v".into(), "h264_nvenc".into(), "-preset".into(), "p4".into(),
+                "-tune".into(), "ll".into(), "-rc".into(), "cbr".into(),
             ],
             VideoEncoder::X264 => vec![
-                "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-                "-keyint_min", "60", "-sc_threshold", "0",
+                "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(),
+                "-tune".into(), "zerolatency".into(),
+                "-keyint_min".into(), gop.clone(), "-sc_threshold".into(), "0".into(),
             ],
         };
         a.extend([
-            "-b:v", "4000k", "-maxrate", "4000k", "-bufsize", "8000k", "-g", "60",
-            "-profile:v", "high",
-            // The window's RGB to HD video's own colours (BT.709, TV range),
+            "-b:v".into(), br.clone(), "-maxrate".into(), br, "-bufsize".into(), buf,
+            "-g".into(), gop,
+            "-profile:v".into(), "high".into(),
+            // The window/output's RGB to HD video's own colours (BT.709, TV range),
             // tagged so players show them as drawn.
-            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-            "-color_range", "tv",
+            "-vf".into(), "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p".into(),
+            "-colorspace".into(), "bt709".into(), "-color_primaries".into(), "bt709".into(),
+            "-color_trc".into(), "bt709".into(), "-color_range".into(), "tv".into(),
         ]);
-        a.into_iter().map(String::from).collect()
+        a
     }
 }
 
@@ -233,11 +248,12 @@ const ICECAST_USER: &str = "source";
 
 impl Config {
     /// The destination URL ffmpeg pushes to (credentials inside for Icecast,
-    /// the stream key for RTMP).
+    /// the stream key for RTMP, passphrase for SRT).
     fn destination(&self) -> String {
         match self.kind {
             Kind::File => self.target.clone(),
             Kind::Rtmp => self.rtmp_url(),
+            Kind::Srt => self.srt_url(),
             Kind::Icecast => {
                 let auth = if self.user.is_empty() && self.password.is_empty() {
                     String::new()
@@ -290,11 +306,35 @@ impl Config {
         }
     }
 
+    fn srt_url(&self) -> String {
+        let raw = self.target.trim();
+        let mut url = if raw.starts_with("srt://") {
+            raw.to_owned()
+        } else {
+            format!("srt://{raw}")
+        };
+        let key = self.key.trim();
+        let has_query = url.contains('?');
+        let mut params: Vec<String> = Vec::new();
+        if !url.contains("mode=") {
+            params.push("mode=caller".into());
+        }
+        if !key.is_empty() && !url.contains("passphrase=") {
+            params.push(format!("passphrase={}", url_escape(key)));
+        }
+        if !params.is_empty() {
+            url.push(if has_query { '&' } else { '?' });
+            url.push_str(&params.join("&"));
+        }
+        url
+    }
+
     /// The destination with any credentials masked, for the UI and logs.
     pub fn display_destination(&self) -> String {
         match self.kind {
             Kind::File => self.target.clone(),
             Kind::Rtmp => mask_rtmp(&self.rtmp_url()),
+            Kind::Srt => mask_srt(&self.srt_url()),
             Kind::Icecast => {
                 let (host, mount) = (self.icecast_host(), self.icecast_mount());
                 if self.user.is_empty() && self.password.is_empty() {
@@ -307,16 +347,20 @@ impl Config {
     }
 
     /// ffmpeg's own words with the credentials taken out: it prints the URL
-    /// it was given (password, stream key) when it fails.
+    /// it was given (password, stream key, SRT passphrase) when it fails.
     fn redact(&self, text: &str) -> String {
         let mut out = text.replace(&self.destination(), &self.display_destination());
         if self.kind == Kind::Rtmp {
             out = out.replace(&self.rtmp_url(), &self.display_destination());
         }
+        if self.kind == Kind::Srt {
+            out = out.replace(&self.srt_url(), &self.display_destination());
+        }
         for secret in [
             self.password.clone(),
             url_escape(&self.password),
             self.key.trim().to_owned(),
+            url_escape(self.key.trim()),
         ] {
             // A secret this short would garble every word it occurs in.
             if secret.chars().count() >= 4 {
@@ -326,21 +370,34 @@ impl Config {
         out
     }
 
-    /// The picture this stream carries (RTMP only).
-    fn picture(&self) -> Option<Picture> {
-        if self.kind == Kind::Rtmp { self.picture } else { None }
+    /// The picture this stream carries (RTMP and SRT).
+    pub fn picture(&self) -> Option<&Picture> {
+        if matches!(self.kind, Kind::Rtmp | Kind::Srt) {
+            self.picture.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Effective video resolution, frame rate and bitrate when carrying a picture.
+    pub fn video_spec(&self) -> VideoSpec {
+        self.video
+            .unwrap_or_else(|| self.picture().map_or(VideoSpec::P720_30, Picture::default_spec))
     }
 
     /// RTMP cannot carry Opus in practice: an FLV stream is AAC.
+    /// SRT with video uses AAC in MPEG-TS for universal player compatibility.
     fn effective_codec(&self) -> Codec {
         match self.kind {
             Kind::Rtmp => Codec::Aac,
+            Kind::Srt if self.picture().is_some() => Codec::Aac,
             _ => self.codec,
         }
     }
 
     fn muxer(&self) -> &'static str {
         match (self.effective_codec(), self.kind) {
+            (_, Kind::Srt) => "mpegts",
             (Codec::Opus, _) => "ogg",
             (Codec::Mp3, _) => "mp3",
             (Codec::Aac, Kind::Rtmp) => "flv",
@@ -356,9 +413,61 @@ impl Config {
         }
     }
 
-    /// The full ffmpeg argument list (`video`: how the picture is coded,
-    /// when the stream carries one).
+    /// The full ffmpeg argument list when ffmpeg writes to the destination
+    /// itself (`video`: how the picture is coded, when the stream carries
+    /// one): only ever a file.
+    #[cfg(test)]
     fn encoder_args(&self, video: Option<VideoEncoder>) -> Vec<String> {
+        self.ffmpeg_args(video, false)
+    }
+
+    /// Whether this stream goes out through the relay: every network
+    /// destination, so no credential (or key typed into the URL) is ever
+    /// on ffmpeg's command line.
+    fn relayed(&self) -> bool {
+        self.kind != Kind::File
+    }
+
+    /// Where the relay sends the stream, with the options ffmpeg would
+    /// otherwise get on its command line.
+    fn relay_target(&self) -> relay::Target {
+        relay::Target {
+            url: self.destination(),
+            options: self.protocol_options(),
+            flush_each: self.kind != Kind::Srt,
+        }
+    }
+
+    /// Options for the protocol (not the muxer) that reaches the server.
+    fn protocol_options(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        if matches!(self.kind, Kind::Icecast | Kind::Rtmp) {
+            // A server that stops answering ends this encoder instead of
+            // holding the stream (and its stop) forever; a stream that was
+            // up then reconnects. (SRT manages its own peer timeout.)
+            out.push(("rw_timeout".into(), "10000000".into()));
+        }
+        if self.kind == Kind::Icecast {
+            // Icecast picks the content type by the muxer name it gets.
+            let content = match self.effective_codec() {
+                Codec::Opus => "application/ogg",
+                Codec::Mp3 => "audio/mpeg",
+                Codec::Aac => "audio/aac",
+            };
+            out.push(("content_type".into(), content.into()));
+            if !self.name.is_empty() {
+                out.push(("ice_name".into(), self.name.clone()));
+            }
+            if self.tls() {
+                out.push(("tls".into(), "1".into()));
+            }
+        }
+        out
+    }
+
+    /// ffmpeg's arguments; `relayed`: the coded stream goes to stdout for
+    /// the relay, and nothing about the destination is on the command line.
+    fn ffmpeg_args(&self, video: Option<VideoEncoder>, relayed: bool) -> Vec<String> {
         let video = video.filter(|_| self.picture().is_some());
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
@@ -366,12 +475,14 @@ impl Config {
             "warning".into(),
             "-nostdin".into(),
             "-nostats".into(),
+        ];
+        if !relayed {
             // What the destination has taken, twice a second on stdout: a
-            // server has accepted the stream once any bytes reach it.
-            "-progress".into(),
-            "pipe:1".into(),
-            "-stats_period".into(),
-            "0.5".into(),
+            // server has accepted the stream once any bytes reach it. (The
+            // relay counts what it sends itself.)
+            args.extend(["-progress", "pipe:1", "-stats_period", "0.5"].map(String::from));
+        }
+        args.extend([
             // (No -thread_queue_size: ffmpeg 9 refuses it on an input, and
             // every broadcast failed with "Invalid argument".)
             "-f".into(),
@@ -384,22 +495,22 @@ impl Config {
             if self.channels == 1 { "mono" } else { "stereo" }.into(),
             "-i".into(),
             "pipe:0".into(),
-        ];
+        ]);
         if let Some(v) = video {
+            let spec = self.video_spec();
             // The picture, paced onto the audio clock by the broadcast
-            // process (`video::pace`): R, G, B, unused, 30 frames a second.
+            // process (`video::pace_for`): R, G, B, unused.
             args.extend(
                 [
-                    // (ffmpeg's own queue of 8 frames: ~30 MB at most.)
                     "-f", "rawvideo", "-pix_fmt", "rgb0",
-                    "-video_size", format!("{}x{}", video::WIDTH, video::HEIGHT).as_str(),
-                    "-framerate", video::FPS.to_string().as_str(),
+                    "-video_size", format!("{}x{}", spec.width, spec.height).as_str(),
+                    "-framerate", spec.fps.to_string().as_str(),
                     "-i", format!("unix:{}", video::encoder_socket().display()).as_str(),
                     "-map", "1:v:0", "-map", "0:a:0",
                 ]
                 .map(String::from),
             );
-            args.extend(v.args());
+            args.extend(v.args(spec));
         }
         args.extend([
             // Never clip the encoder: a little headroom before coding.
@@ -412,13 +523,6 @@ impl Config {
             "-b:a".into(),
             format!("{}k", self.bitrate_kbps.max(32)),
         ]);
-        if self.kind != Kind::File {
-            // A server that stops answering ends this encoder instead of
-            // holding the stream (and its stop) forever; a stream that was
-            // up then reconnects.
-            args.push("-rw_timeout".into());
-            args.push("10000000".into());
-        }
         args.push("-f".into());
         args.push(self.muxer().into());
         if self.kind == Kind::Rtmp {
@@ -426,25 +530,16 @@ impl Config {
             args.push("-flvflags".into());
             args.push("no_duration_filesize".into());
         }
-        if self.kind == Kind::Icecast {
-            // Icecast picks the content type by the muxer name it gets.
-            let content = match self.effective_codec() {
-                Codec::Opus => "application/ogg",
-                Codec::Mp3 => "audio/mpeg",
-                Codec::Aac => "audio/aac",
-            };
-            args.push("-content_type".into());
-            args.push(content.into());
-            if !self.name.is_empty() {
-                args.push("-ice_name".into());
-                args.push(self.name.clone());
+        if relayed {
+            // Every packet straight to the relay: a pipe would hold 32 KiB.
+            args.extend(["-flush_packets", "1", "pipe:1"].map(String::from));
+        } else {
+            for (k, v) in self.protocol_options() {
+                args.push(format!("-{k}"));
+                args.push(v);
             }
-            if self.tls() {
-                args.push("-tls".into());
-                args.push("1".into());
-            }
+            args.push(self.destination());
         }
-        args.push(self.destination());
         args
     }
 }
@@ -473,6 +568,39 @@ fn mask_rtmp(url: &str) -> String {
         (true, _) => host.to_owned(),
         (false, false) => format!("{host}/{app}"),
         (false, true) => format!("{host}/{app}/••••"),
+    }
+}
+
+/// `srt://host:9000?mode=caller&passphrase=SECRET` → `srt://host:9000?mode=caller&passphrase=••••`.
+fn mask_srt(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (head, query) = match rest.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (rest, None),
+    };
+    let host = head.rsplit('@').next().unwrap_or(head);
+    match query {
+        None => format!("srt://{host}"),
+        Some(q) => {
+            let masked: Vec<String> = q
+                .split('&')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    if let Some((k, _)) = p.split_once('=')
+                        && k.eq_ignore_ascii_case("passphrase")
+                    {
+                        format!("{k}=••••")
+                    } else {
+                        p.to_owned()
+                    }
+                })
+                .collect();
+            if masked.is_empty() {
+                format!("srt://{host}")
+            } else {
+                format!("srt://{host}?{}", masked.join("&"))
+            }
+        }
     }
 }
 
@@ -516,7 +644,9 @@ fn unix_now() -> f64 {
 struct GapDetector {
     rate: f64,
     frames: u64,
-    base: Option<(Instant, u64)>,
+    /// When the count was last level, the frames then, and the time the
+    /// reader had spent waiting on the encoder by then.
+    base: Option<(Instant, u64, Duration)>,
 }
 
 impl GapDetector {
@@ -525,22 +655,30 @@ impl GapDetector {
     }
 
     /// `frames` more arrived at `now`; true when they came after a gap.
-    fn observe(&mut self, now: Instant, frames: u64) -> bool {
+    ///
+    /// `waited` is the time the reader has spent, in all, blocked handing
+    /// audio to the encoder. While it waits (the encoder starting its video
+    /// and connecting, a slow network) the capture keeps the audio, and it
+    /// is read in a burst afterwards: late, not lost. Only time the capture
+    /// itself was short counts, so starting a stream counts no dropout.
+    fn observe(&mut self, now: Instant, frames: u64, waited: Duration) -> bool {
         self.frames += frames;
         // The clock starts with the first audio, not with the capture
         // starting up.
-        let Some((at, base)) = self.base else {
-            self.base = Some((now, self.frames));
+        let Some((at, base, waited_then)) = self.base else {
+            self.base = Some((now, self.frames, waited));
             return false;
         };
-        let elapsed = now.saturating_duration_since(at);
+        let elapsed = now
+            .saturating_duration_since(at)
+            .saturating_sub(waited.saturating_sub(waited_then));
         let behind = elapsed.as_secs_f64() * self.rate - (self.frames - base) as f64;
         if behind > self.rate * 0.25 {
-            self.base = Some((now, self.frames));
+            self.base = Some((now, self.frames, waited));
             return true;
         }
         if behind < self.rate * 0.05 && elapsed > Duration::from_secs(10) {
-            self.base = Some((now, self.frames));
+            self.base = Some((now, self.frames, waited));
         }
         false
     }
@@ -589,6 +727,9 @@ impl Drop for ChildGuard {
 struct Encoder {
     child: Option<Child>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// Ends a relay waiting on the network, so a stop never waits on a
+    /// server that stopped answering.
+    stop: Arc<AtomicBool>,
 }
 
 impl Encoder {
@@ -605,8 +746,18 @@ impl Encoder {
     ) -> std::io::Result<Encoder> {
         shared.accepted.store(false, Ordering::Relaxed);
         shared.encoder_frames.store(0, Ordering::Relaxed);
+        let relayed = config.relayed();
+        if relayed && !relay::available() {
+            // Never fall back to ffmpeg connecting itself: the address
+            // would be on its command line.
+            return Err(std::io::Error::other(
+                "could not load FFmpeg's libavformat to reach the server (install FFmpeg's shared libraries)",
+            ));
+        }
         let mut child = Command::new("ffmpeg")
-            .args(config.encoder_args(video))
+            .args(config.ffmpeg_args(video, relayed))
+            // The config (credentials included) is this process's alone.
+            .env_remove(CONFIG_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -615,8 +766,11 @@ impl Encoder {
         *input.lock().unwrap() = child.stdin.take().map(Arc::new);
         let mut err = child.stderr.take().expect("piped");
         let out = child.stdout.take().expect("piped");
-        let mut guard = Encoder { child: Some(child), threads: Vec::new() };
-        let tail = tail.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let relay_failed = Arc::new(AtomicBool::new(false));
+        let mut guard = Encoder { child: Some(child), threads: Vec::new(), stop: stop.clone() };
+        let err_tail = tail.clone();
+        let err_after_relay = relay_failed.clone();
         guard.threads.push(
             std::thread::Builder::new()
                 .name("patch-bc-stderr".into())
@@ -625,8 +779,9 @@ impl Encoder {
                     loop {
                         match err.read(&mut buf) {
                             Ok(0) | Err(_) => break,
+                            Ok(_) if err_after_relay.load(Ordering::Relaxed) => {}
                             Ok(n) => {
-                                if let Ok(mut t) = tail.lock() {
+                                if let Ok(mut t) = err_tail.lock() {
                                     t.push_str(&String::from_utf8_lossy(&buf[..n]));
                                     keep_tail(&mut t, 4096);
                                 }
@@ -635,6 +790,32 @@ impl Encoder {
                     }
                 })?,
         );
+        if relayed {
+            let target = config.relay_target();
+            let display = config.display_destination();
+            let progress = relay::Progress {
+                sent: {
+                    let shared = shared.clone();
+                    let mut last = 0u64;
+                    Box::new(move |total| {
+                        shared.bytes.fetch_add(total - last, Ordering::Relaxed);
+                        last = total;
+                        if total > 0 && !shared.accepted.swap(true, Ordering::Relaxed) {
+                            shared.reconnecting.store(false, Ordering::Relaxed);
+                        }
+                    })
+                },
+                tail: tail.clone(),
+                stop,
+                failed: relay_failed,
+            };
+            guard.threads.push(
+                std::thread::Builder::new()
+                    .name("patch-bc-relay".into())
+                    .spawn(move || relay::run(target, &display, out, progress))?,
+            );
+            return Ok(guard);
+        }
         let shared = shared.clone();
         guard.threads.push(
             std::thread::Builder::new()
@@ -676,6 +857,7 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(c) = self.child.as_mut() {
             let _ = c.kill();
             let _ = c.wait();
@@ -693,7 +875,7 @@ fn progress_bytes(line: &str) -> Option<u64> {
 
 /// Keep the last `max` bytes of `t`, from a line start and on a character
 /// boundary (draining mid-character would panic, and panics abort).
-fn keep_tail(t: &mut String, max: usize) {
+pub(crate) fn keep_tail(t: &mut String, max: usize) {
     if t.len() <= max {
         return;
     }
@@ -822,9 +1004,9 @@ fn broadcast(
     let mut pipe = capture.0.as_mut().unwrap().stdout.take().expect("piped");
     let tail = Arc::new(Mutex::new(String::new()));
     let encoder_in: EncoderInput = Arc::new(Mutex::new(None));
-    // The picture (RTMP): windows send frames in, the pacer feeds ffmpeg.
+    // The picture (RTMP / SRT): windows or Wayland outputs send frames in, the pacer feeds ffmpeg.
     let picture = match config.picture() {
-        Some(_) => Some(Pictures::start(shared, config.rate)?),
+        Some(pic) => Some(Pictures::start(shared, config.rate, pic, config.video_spec())?),
         None => None,
     };
     let video = picture.as_ref().map(|p| p.encoder);
@@ -842,6 +1024,7 @@ fn broadcast(
             let mut have = 0usize;
             let mut samples: Vec<f32> = Vec::with_capacity(buf.len() / 4);
             let mut gaps = GapDetector::new(rate);
+            let mut waited = Duration::ZERO;
             loop {
                 if read_state.stop.load(Ordering::Relaxed) {
                     break;
@@ -864,7 +1047,10 @@ fn broadcast(
                 }
                 let input = read_into.lock().unwrap().clone();
                 if let Some(w) = input {
-                    if (&*w).write_all(&buf[..whole]).is_ok() {
+                    let writing = Instant::now();
+                    let wrote = (&*w).write_all(&buf[..whole]).is_ok();
+                    waited += writing.elapsed();
+                    if wrote {
                         let n = (whole / frame) as u64;
                         read_state.frames.fetch_add(n, Ordering::Relaxed);
                         read_state.encoder_frames.fetch_add(n, Ordering::Relaxed);
@@ -893,7 +1079,7 @@ fn broadcast(
                     let mut peak = read_state.peak.lock().unwrap();
                     *peak = peak.max(s.peak[0].max(s.peak[1]));
                 }
-                if gaps.observe(Instant::now(), (whole / frame) as u64) {
+                if gaps.observe(Instant::now(), (whole / frame) as u64, waited) {
                     read_state.dropouts.fetch_add(1, Ordering::Relaxed);
                 }
                 buf.copy_within(whole..have, 0);
@@ -1001,47 +1187,68 @@ fn broadcast(
     Ok(())
 }
 
-/// The picture's two sockets and threads (see `video`), for one broadcast.
+/// The picture's sockets and threads (see `video` / `wayland`), for one broadcast.
 struct Pictures {
     encoder: VideoEncoder,
+    spec: VideoSpec,
     latest: video::SharedLatest,
     /// Ends its threads when it goes (also when the broadcast never got
     /// going: a setup step after it failed).
     halt: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
-    _sockets: [SocketCleanup; 2],
+    _sockets: Vec<SocketCleanup>,
 }
 
 impl Pictures {
-    fn start(shared: &Arc<Shared>, rate: u32) -> std::io::Result<Pictures> {
-        let (from_windows, to_encoder) = (video::picture_socket(), video::encoder_socket());
+    fn start(
+        shared: &Arc<Shared>,
+        rate: u32,
+        picture: &Picture,
+        spec: VideoSpec,
+    ) -> std::io::Result<Pictures> {
+        let to_encoder = video::encoder_socket();
         let bind = |path: &Path| -> std::io::Result<UnixListener> {
             let _ = std::fs::remove_file(path);
             let l = UnixListener::bind(path)?;
             patch_core::ipc::private_socket(path);
             Ok(l)
         };
-        let windows = bind(&from_windows)?;
         let ffmpeg = bind(&to_encoder)?;
-        let sockets = [SocketCleanup(from_windows), SocketCleanup(to_encoder)];
-        let latest = video::latest();
+        let mut sockets = vec![SocketCleanup(to_encoder)];
+        let latest = video::latest_for(spec);
         let halt = Arc::new(AtomicBool::new(false));
         let stopped = |s: &Arc<Shared>| {
             let (s, halt) = (s.clone(), halt.clone());
             move || s.stop.load(Ordering::Relaxed) || halt.load(Ordering::Relaxed)
         };
-        let threads = vec![
-            video::serve_pictures(windows, latest.clone(), stopped(shared))?,
-            video::pace(
-                ffmpeg,
-                latest.clone(),
-                shared.encoder_frames.clone(),
-                rate,
-                shared.video_frames.clone(),
-                stopped(shared),
-            )?,
-        ];
-        Ok(Pictures { encoder: VideoEncoder::probe(), latest, halt, threads, _sockets: sockets })
+        let producer = match picture {
+            Picture::Performer | Picture::Visualiser => {
+                let from_windows = video::picture_socket();
+                let windows = bind(&from_windows)?;
+                sockets.push(SocketCleanup(from_windows));
+                video::serve_pictures_for(windows, latest.clone(), spec, stopped(shared))?
+            }
+            Picture::Output(name) => {
+                wayland::capture_output(name.clone(), spec, latest.clone(), stopped(shared))?
+            }
+        };
+        let pacer = video::pace_for(
+            ffmpeg,
+            latest.clone(),
+            spec,
+            shared.encoder_frames.clone(),
+            rate,
+            shared.video_frames.clone(),
+            stopped(shared),
+        )?;
+        Ok(Pictures {
+            encoder: VideoEncoder::probe(),
+            spec,
+            latest,
+            halt,
+            threads: vec![producer, pacer],
+            _sockets: sockets,
+        })
     }
 }
 
@@ -1128,12 +1335,15 @@ fn handle(
                 "reconnects": s.reconnects.load(Ordering::Relaxed),
                 "error": s.error.lock().unwrap().clone(),
                 "note": config.redact(tail.lock().unwrap().trim()),
-                // The picture: which window, whether one is sending frames
+                // The picture: which source, whether frames are arriving
                 // (else the stream shows black), how it is coded.
                 "picture": config.picture().map(Picture::encode),
                 "picture_live": picture.is_some_and(|p| video::is_fed(&p.latest)),
                 "video_encoder": picture.map(|p| p.encoder.encode()),
                 "video_frames": s.video_frames.load(Ordering::Relaxed),
+                "video_size": picture.map(|p| format!("{}x{}", p.spec.width, p.spec.height)),
+                "video_fps": picture.map(|p| p.spec.fps),
+                "video_preset": picture.map(|p| p.spec.preset_name()),
             });
             let _ = writeln!(w, "{status}");
         }
@@ -1196,7 +1406,7 @@ pub fn start(exe: &Path, config: &Config) -> Result<f64, String> {
     if status().is_some() {
         return Err("already broadcasting".into());
     }
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "source": config.source.encode(),
         "label": config.label,
         "kind": config.kind.encode(),
@@ -1210,8 +1420,12 @@ pub fn start(exe: &Path, config: &Config) -> Result<f64, String> {
         "rate": config.rate,
         "channels": config.channels,
         "name": config.name,
-        "picture": config.picture.map_or("none", Picture::encode),
+        "picture": config.picture.as_ref().map_or_else(|| "none".to_string(), Picture::encode),
     });
+    if let Some(v) = config.video {
+        json["video_preset"] = serde_json::json!(v.preset_name());
+        json["video_bitrate"] = serde_json::json!(v.bitrate_kbps);
+    }
     let asked = unix_now();
     // The config (with any stream password) goes in the environment, which
     // only this user can read, not the command line every process can.
@@ -1289,6 +1503,22 @@ pub fn wait_until_live(asked: f64, timeout: Duration) -> Result<serde_json::Valu
 
 /// A config from the JSON the UI builds.
 pub fn config_from_json(v: &serde_json::Value) -> Result<Config, String> {
+    let picture = match v["picture"].as_str() {
+        Some("none") => None,
+        Some(p) => Some(Picture::parse(p).ok_or("Invalid picture")?),
+        None => Some(Picture::Performer),
+    };
+    let mut video = match v["video_preset"].as_str() {
+        Some(p) if !p.is_empty() => Some(VideoSpec::parse_preset(p).ok_or("Invalid video preset")?),
+        _ => None,
+    };
+    if let Some(vb) = v["video_bitrate"].as_u64().filter(|&n| n >= 500) {
+        let mut spec = video.unwrap_or_else(|| {
+            picture.as_ref().map_or(VideoSpec::P720_30, Picture::default_spec)
+        });
+        spec.bitrate_kbps = (vb as u32).clamp(500, 50_000);
+        video = Some(spec);
+    }
     Ok(Config {
         source: Source::parse(v["source"].as_str().unwrap_or_default())
             .ok_or("Invalid broadcast source")?,
@@ -1304,13 +1534,8 @@ pub fn config_from_json(v: &serde_json::Value) -> Result<Config, String> {
         rate: v["rate"].as_u64().unwrap_or(48_000) as u32,
         channels: v["channels"].as_u64().unwrap_or(2) as u16,
         name: v["name"].as_str().unwrap_or_default().to_owned(),
-        // RTMP carries the Performer unless told otherwise ("none": sound
-        // only, for a server that takes that).
-        picture: match v["picture"].as_str() {
-            Some("none") => None,
-            Some(p) => Some(Picture::parse(p).ok_or("Invalid picture")?),
-            None => Some(Picture::Performer),
-        },
+        picture,
+        video,
     })
 }
 
@@ -1333,7 +1558,7 @@ mod tests {
         }
         assert_eq!(Source::parse("program:mix"), None);
         assert_eq!(Source::parse("device:"), None);
-        for k in [Kind::Icecast, Kind::Rtmp, Kind::File] {
+        for k in [Kind::Icecast, Kind::Rtmp, Kind::Srt, Kind::File] {
             assert_eq!(Kind::parse(k.encode()), Some(k));
         }
         for c in [Codec::Opus, Codec::Mp3, Codec::Aac] {
@@ -1357,6 +1582,7 @@ mod tests {
             channels: 2,
             name: "Patch".into(),
             picture: None,
+            video: None,
         }
     }
 
@@ -1484,6 +1710,36 @@ mod tests {
         assert_eq!(mask_rtmp("rtmp://user:pw@live.example"), "live.example");
     }
 
+    /// Every local account can read a process's command line: no stream
+    /// key, SRT passphrase or Icecast password may ever be on ffmpeg's.
+    #[test]
+    fn no_credential_is_on_ffmpegs_command_line() {
+        let rtmp = rtmp_config("rtmps://live.example:443/app", "sk-SECRETKEY");
+        let srt = Config {
+            kind: Kind::Srt,
+            target: "srt://srt.example:9000".into(),
+            key: "SRTPASSPHRASE".into(),
+            ..icecast_config()
+        };
+        let ice = Config { password: "ICEPASSWORD".into(), ..icecast_config() };
+        for (config, secret) in [(&rtmp, "SECRETKEY"), (&srt, "SRTPASSPHRASE"), (&ice, "ICEPASSWORD")] {
+            assert!(config.relayed(), "{:?}", config.kind);
+            for video in [None, Some(VideoEncoder::X264)] {
+                let args = config.ffmpeg_args(video, true);
+                assert!(!args.iter().any(|a| a.contains(secret)), "{args:?}");
+                assert!(!args.iter().any(|a| a.contains("://")), "{args:?}");
+                assert_eq!(args.last().map(String::as_str), Some("pipe:1"), "{args:?}");
+            }
+            assert!(config.relay_target().url.contains(secret));
+        }
+        let opts = ice.relay_target().options;
+        assert!(opts.contains(&("content_type".into(), "application/ogg".into())), "{opts:?}");
+        assert!(opts.contains(&("ice_name".into(), "Patch".into())), "{opts:?}");
+        assert!(!srt.relay_target().flush_each);
+        let file = Config { kind: Kind::File, target: "/tmp/x.ogg".into(), ..icecast_config() };
+        assert!(!file.relayed());
+    }
+
     /// ffmpeg prints the URL it was given when it fails (seen with ffmpeg
     /// 9.1: "Error opening output file icecast://source:hunter2@…").
     #[test]
@@ -1553,7 +1809,7 @@ mod tests {
         let mut t = 0.6;
         while t < 12.0 {
             let silent = (3.0..4.0).contains(&t) || (8.0..9.0).contains(&t);
-            if !silent && g.observe(at(t), 960) {
+            if !silent && g.observe(at(t), 960, Duration::ZERO) {
                 gaps += 1;
             }
             t += 0.02;
@@ -1564,11 +1820,44 @@ mod tests {
         let mut drifted = 0;
         for k in 0..(2 * 3600 * 50) {
             // 960 frames every 20 ms by a clock 100 ppm slow.
-            if g.observe(at(k as f64 * 0.02 * 1.0001), 960) {
+            if g.observe(at(k as f64 * 0.02 * 1.0001), 960, Duration::ZERO) {
                 drifted += 1;
             }
         }
         assert_eq!(drifted, 0);
+    }
+
+    /// Starting a stream: the reader waits 1.5 s on the encoder (video
+    /// starting, the server connecting) while the capture holds the audio,
+    /// then reads the backlog in 64 KiB bursts. Late, not lost: no dropout.
+    /// A real gap after that still counts.
+    #[test]
+    fn waiting_on_the_encoder_is_no_dropout() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut g = GapDetector::new(48_000);
+        let mut gaps = 0;
+        assert!(!g.observe(at(0.0), 960, Duration::ZERO));
+        // Blocked in the write until 1.5 s; 72 000 frames wait in the capture.
+        let waited = Duration::from_millis(1480);
+        let mut backlog = 72_000u64;
+        let mut t = 1.5;
+        while backlog > 0 {
+            let n = backlog.min(8192);
+            backlog -= n;
+            if g.observe(at(t), n, waited) {
+                gaps += 1;
+            }
+            t += 0.001;
+        }
+        while t < 20.0 {
+            let silent = (12.0..13.0).contains(&t);
+            if !silent && g.observe(at(t), 960, waited) {
+                gaps += 1;
+            }
+            t += 0.02;
+        }
+        assert_eq!(gaps, 1);
     }
 
     #[test]
@@ -1583,6 +1872,39 @@ mod tests {
         std::fs::write(dir.join("set-2.ogg"), b"x").unwrap();
         assert_eq!(free_path(set), dir.join("set-3.ogg").to_str().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn srt_and_wayland_output_1080p60() {
+        let srt = Config {
+            kind: Kind::Srt,
+            target: "192.168.1.50:9000".into(),
+            key: "supersecretpass".into(),
+            picture: Some(Picture::Output("STREAM".into())),
+            video: None,
+            ..icecast_config()
+        };
+        assert_eq!(
+            srt.destination(),
+            "srt://192.168.1.50:9000?mode=caller&passphrase=supersecretpass"
+        );
+        assert_eq!(
+            srt.display_destination(),
+            "srt://192.168.1.50:9000?mode=caller&passphrase=••••"
+        );
+        assert!(!srt.display_destination().contains("supersecretpass"));
+        let err = srt.redact("Error opening srt://192.168.1.50:9000?mode=caller&passphrase=supersecretpass: timeout");
+        assert!(!err.contains("supersecretpass"), "{err}");
+
+        let args = srt.encoder_args(Some(VideoEncoder::Nvenc));
+        let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
+        assert_eq!(after("-video_size"), "1920x1080");
+        assert_eq!(after("-framerate"), "60");
+        assert_eq!(after("-g"), "120");
+        assert_eq!(after("-b:v"), "6000k");
+        assert_eq!(after("-c:a"), "aac");
+        assert!(!args.iter().any(|a| a == "-rw_timeout"));
+        assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
     }
 
     #[test]

@@ -1,15 +1,22 @@
 [package]
 name = "patch-broadcast"
-description = "Patch broadcast unit: detached streamer, PipeWire capture to Icecast / RTMP / file"
+description = "Patch broadcast unit: detached streamer, PipeWire + Wayland capture to Icecast / RTMP / SRT / file"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "patch-streamer"
+path = "src/bin/patch_streamer.rs"
+
 [dependencies]
+libc.workspace = true
 patch-core.workspace = true
 patch-meter.workspace = true
 serde_json = "1"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [lints]
 workspace = true

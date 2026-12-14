@@ -117,6 +117,29 @@ with tempfile.TemporaryDirectory(prefix="patch-bc-") as folder:
         assert r.returncode == 0, r.stderr
         return json.loads(r.stdout), time.monotonic() - began
 
+    def encoder_command_lines():
+        """This test's broadcast encoders' command lines: what any local
+        account can read in /proc. Only encoders started under this test's
+        runtime directory: a real stream may be running beside it, and its
+        command line is never read or printed here."""
+        mine = f"XDG_RUNTIME_DIR={env['XDG_RUNTIME_DIR']}".encode()
+        found = []
+        for d in Path("/proc").iterdir():
+            try:
+                if mine not in (d / "environ").read_bytes().split(b"\0"):
+                    continue
+                argv = (d / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if argv and argv[0].endswith(b"ffmpeg") and b"pipe:0" in argv:
+                found.append(b" ".join(argv).decode(errors="replace"))
+        return found
+
+    def no_secret_on(lines, *secrets):
+        # A count only: a failing check must not print the secret it found.
+        leaks = sum(any(x in l for x in secrets) for l in lines)
+        assert lines and leaks == 0, f"{leaks} of {len(lines)} encoder command lines hold a credential"
+
     def wait_for(pred, secs, what):
         until = time.monotonic() + secs
         while time.monotonic() < until:
@@ -161,6 +184,7 @@ with tempfile.TemporaryDirectory(prefix="patch-bc-") as folder:
     assert server.auth == ["source:p@ss/w#rd?:%x"], server.auth
     s = wait_for(lambda s: isinstance(s, dict) and s["bytes"] > 0, 3, "bytes sent")
     assert "p@ss" not in json.dumps(s)
+    no_secret_on(encoder_command_lines(), "p@ss", "p%40ss", "127.0.0.1")
     stop()
 
     # 3. A server that drops the stream: RECONNECTING, then ON AIR again,
@@ -255,6 +279,7 @@ with tempfile.TemporaryDirectory(prefix="patch-bc-") as folder:
     s = wait_for(lambda s: isinstance(s, dict) and s["picture_live"], 5, "the picture on air")
     assert s["picture"] == "performer" and s["video_encoder"] == "libx264", s
     assert s["target"] == f"127.0.0.1:{port}/live/••••" and "SECRETKEY" not in json.dumps(s), s
+    no_secret_on(encoder_command_lines(), "SECRETKEY")
     time.sleep(3)
     feeding.clear()
     sender.join()
@@ -282,6 +307,6 @@ with tempfile.TemporaryDirectory(prefix="patch-bc-") as folder:
     assert all(abs(a - b) <= 12 for a, b in zip(lit, [200, 40, 40])), f"the window's colour came out as {lit}"
     assert max(dark) <= 20, f"no window should be black, came out as {dark}"
 
-print("Broadcast: file finalize + no overwrite, ON AIR on accept, escaped credentials, "
+print("Broadcast: file finalize + no overwrite, ON AIR on accept, escaped credentials (never on a command line), "
       "reconnect, refusal kept, stalled stop, every capture gap counted, "
       "RTMP picture paced in step and black without a window passed")

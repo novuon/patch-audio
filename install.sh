@@ -561,6 +561,7 @@ say "Setup: ${PROFILE} · modules: ${CHOSEN_LIST:-none (Patch core)} · default 
 # other checkout (work in progress) is compiled here.
 PREBUILT=""
 REMOTE_PREBUILT=""
+STREAMER_PREBUILT=""
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 release_checkout() {
@@ -585,6 +586,8 @@ fetch_prebuilt() {
   tar -xzf "$TMP/$kit" -C "$TMP" "patch-$VERSION/bin/omarchy-patch" && PREBUILT="$TMP/patch-$VERSION/bin/omarchy-patch"
   tar -xzf "$TMP/$kit" -C "$TMP" "patch-$VERSION/bin/patch-remote" 2>/dev/null \
     && REMOTE_PREBUILT="$TMP/patch-$VERSION/bin/patch-remote"
+  tar -xzf "$TMP/$kit" -C "$TMP" "patch-$VERSION/bin/patch-streamer" 2>/dev/null \
+    && STREAMER_PREBUILT="$TMP/patch-$VERSION/bin/patch-streamer"
   return 0
 }
 if [[ $BUILD_HERE == 0 ]]; then
@@ -752,7 +755,7 @@ if [[ -z $PREBUILT ]]; then
   say "Compiling Patch (release; a few minutes the first time)…"
   features=()
   [[ $WANT_FLAVOR == generic ]] && features=(--features generic)
-  cargo build --release --locked -p patch -p patch-remote "${features[@]}"
+  cargo build --release --locked -p patch -p patch-remote -p patch-broadcast "${features[@]}"
   PREBUILT=target/release/omarchy-patch
 fi
 
@@ -762,6 +765,14 @@ say "Installing into $PREFIX"
 install -Dm755 "$PREBUILT" "$BIN/omarchy-patch"
 # Outside Omarchy the command has its plain name too.
 ((OMARCHY)) || ln -sfn omarchy-patch "$BIN/patch-audio"
+# On Omarchy, the engine of the Patch Streamer bar widget (the widget is a
+# shell plugin, added from Omarchy's plugin marketplace or this kit's
+# plugins/; nothing is put on the bar here).
+streamer_bin=${STREAMER_PREBUILT:-bin/patch-streamer}
+[[ -x $streamer_bin ]] || streamer_bin=target/release/patch-streamer
+if ((OMARCHY)) && [[ -x $streamer_bin ]]; then
+  install -Dm755 "$streamer_bin" "$BIN/patch-streamer"
+fi
 # Installed over a running Patch: the engine hands over to this build now,
 # without a gap (otherwise the old one plays on until the next login).
 # Then the librarian stops: the new engine starts the new one on its next

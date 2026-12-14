@@ -257,12 +257,13 @@ export component BroadcastSurface inherits Rectangle {
                     spacing: Theme.s3;
                     Chip { text: "Icecast"; on: BroadcastState.kind == "icecast"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-kind("icecast"); } }
                     Chip { text: "RTMP"; on: BroadcastState.kind == "rtmp"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-kind("rtmp"); } }
+                    Chip { text: "SRT"; on: BroadcastState.kind == "srt"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-kind("srt"); } }
                     Chip { text: "File"; on: BroadcastState.kind == "file"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-kind("file"); } }
                     Rectangle { }
                 }
                 Field {
                     label: BroadcastState.kind == "file" ? "File path" : "Server";
-                    placeholder: BroadcastState.kind == "icecast" ? "http://host:8000" : BroadcastState.kind == "rtmp" ? "rtmp://host/app" : "~/Music/Patch Broadcast/set.ogg";
+                    placeholder: BroadcastState.kind == "icecast" ? "http://host:8000" : BroadcastState.kind == "rtmp" ? "rtmp://host/app" : BroadcastState.kind == "srt" ? "srt://host:9000" : "~/Music/Patch Broadcast/set.ogg";
                     value <=> BroadcastState.target;
                     edited(t) => { BroadcastState.edit("target", t); }
                 }
@@ -270,20 +271,22 @@ export component BroadcastSurface inherits Rectangle {
                 if BroadcastState.kind == "icecast": Field { label: "User"; placeholder: "source"; value <=> BroadcastState.user; edited(t) => { BroadcastState.edit("user", t); } }
                 if BroadcastState.kind == "icecast": SecretField { label: "Password"; placeholder: "stream password"; value <=> BroadcastState.password; edited(t) => { BroadcastState.edit("password", t); } }
                 if BroadcastState.kind == "rtmp": SecretField { label: "Stream key"; placeholder: "from your streaming service"; value <=> BroadcastState.key; edited(t) => { BroadcastState.edit("key", t); } }
-                // The picture (RTMP): a Patch window as drawn, or none.
-                if BroadcastState.kind == "rtmp": HorizontalLayout {
+                if BroadcastState.kind == "srt": SecretField { label: "Passphrase"; placeholder: "optional SRT passphrase"; value <=> BroadcastState.key; edited(t) => { BroadcastState.edit("key", t); } }
+                // The picture (RTMP / SRT): a Patch window, a Wayland display, or none.
+                if BroadcastState.kind == "rtmp" || BroadcastState.kind == "srt": HorizontalLayout {
                     spacing: Theme.s3;
                     Label { text: "Picture"; tone: "faint"; small: true; caps: true; horizontal-stretch: 0; width: 96px; vertical-alignment: center; }
                     Chip { text: "Performer"; on: BroadcastState.picture == "performer"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-picture("performer"); } }
                     Chip { text: "Visualiser"; on: BroadcastState.picture == "visualiser"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-picture("visualiser"); } }
+                    Chip { text: "STREAM"; on: BroadcastState.picture == "output:STREAM"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-picture("output:STREAM"); } }
                     Chip { text: "Sound only"; on: BroadcastState.picture == "none"; enabled: !BroadcastState.active; clicked => { BroadcastState.set-picture("none"); } }
                     Rectangle { }
-                    if BroadcastState.picture != "none": Button {
+                    if BroadcastState.picture == "performer" || BroadcastState.picture == "visualiser": Button {
                         text: BroadcastState.picture == "visualiser" ? "Show Visualiser" : "Show Performer";
                         clicked => { Host.focus-surface(BroadcastState.picture); }
                     }
                 }
-                if BroadcastState.kind == "rtmp": Label { text: BroadcastState.picture-note; tone: BroadcastState.picture-ok ? "faint" : "warn"; small: true; wrap: word-wrap; }
+                if BroadcastState.kind == "rtmp" || BroadcastState.kind == "srt": Label { text: BroadcastState.picture-note; tone: BroadcastState.picture-ok ? "faint" : "warn"; small: true; wrap: word-wrap; }
                 Field { label: "Stream name"; placeholder: "Patch"; value <=> BroadcastState.name; edited(t) => { BroadcastState.edit("name", t); } }
                 // Codec, bitrate, rate.
                 HorizontalLayout {

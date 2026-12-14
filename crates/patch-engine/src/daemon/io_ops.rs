@@ -87,8 +87,14 @@ pub(super) fn op_mic(s: &Shared, req: &Value) -> Result<Value, String> {
                         voice: VoiceSetup::default(),
                         previous_profile: None,
                         input_send: true,
+                        system: false,
                     });
                     m.source = src.to_string();
+                    // A Remote voice is nobody's microphone: the lane stops
+                    // following the system one.
+                    if remote {
+                        m.system = false;
+                    }
                     if remote && !was_remote {
                         // A guest on a broadcast console: heard in the program
                         // at once (it was audible before), out of Patch Input
@@ -141,6 +147,9 @@ pub(super) fn op_mic(s: &Shared, req: &Value) -> Result<Value, String> {
             }
             links.recheck = 2;
         }
+        // The keeper puts a gone device's fallback in and shows Mic 1's
+        // source in the bar.
+        crate::events::kick();
         Ok(mics_json(s))
 }
 

@@ -1612,3 +1612,41 @@ fn rt_cycle_cost() {
         println!("rt_cycle_cost {label}: p50 {:.2} µs, p99 {:.2} µs", pct(0.5), pct(0.99));
     }
 }
+
+#[test]
+fn headphone_blend_aligns_the_cue_to_limited_program() {
+    for rate in [44_100, 48_000, 96_000] {
+        for frames in [64, 128, 256] {
+            for (mix, limited) in [(0.5, true), (0.0, true), (1.0, true), (0.5, false)] {
+                let p = Arc::new(Params::new(&["bus", "deck-a"]));
+                // A loaded native deck keeps the master lookahead engaged.
+                p.decks[0].active.store(true, Ordering::Relaxed);
+                p.master_limiter.store(limited, Ordering::Relaxed);
+                p.set_pfl(0, true);
+                p.set_cue_mix(mix);
+                p.set_cue_level(1.0);
+                let mut rt = Rt::new(p);
+                let delay = if limited { (rate as f64 * 0.0015).round() as usize } else { 0 };
+                let expected = if mix == 0.0 { 0 } else { delay };
+                let mut signal = vec![0.0; frames];
+                let [mut l, mut r, mut cl, mut cr] = std::array::from_fn(|_| vec![0.0; frames]);
+                for block in 0..12 {
+                    signal[0] = if block == 6 { 0.25 } else { 0.0 };
+                    let at = block * frames;
+                    let stamp = Clock { rate, position: at as u64, ..clock(frames as u32) };
+                    rt.run(&stamp, &[Some(&signal), Some(&signal), None, None],
+                           [&mut l, &mut r], Some([&mut cl, &mut cr]));
+                    for i in 0..frames {
+                        let impulse = |offset| if at + i == 6 * frames + offset { 0.25 } else { 0.0 };
+                        assert!((l[i] - impulse(delay)).abs() < 1e-5);
+                        assert_eq!(l[i], r[i]);
+                        assert_eq!(cl[i], cr[i]);
+                        assert!((cl[i] - impulse(expected)).abs() < 1e-5,
+                            "rate {rate} frames {frames} blend {mix} limiter {limited}, at {} got {}",
+                            at + i, cl[i]);
+                    }
+                }
+            }
+        }
+    }
+}

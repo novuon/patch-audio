@@ -1251,6 +1251,10 @@ pub struct Rt {
     eq_buf: Box<[f32]>,
     /// Headphone cue sum (L, R) and the blend/level reached last block.
     cue_sum: Box<[f32]>,
+    // Align PFL with the limited program only in the headphone blend.
+    cue_delay: [[f32; limiter::MAX_LOOKAHEAD]; 2],
+    cue_delay_len: usize,
+    cue_delay_pos: usize,
     input_sum: Box<[f32]>,
     /// The mix-minus lanes as they went into the program this block (N−1
     /// for Patch Input when it carries the whole program).
@@ -1405,6 +1409,9 @@ impl Rt {
             pieces: Box::new([(0, 0.0, eq::Settings::default()); MAX_PIECES]),
             eq_buf: vec![0.0; MAX_FRAMES].into_boxed_slice(),
             cue_sum: vec![0.0; MAX_FRAMES * 2].into_boxed_slice(),
+            cue_delay: [[0.0; limiter::MAX_LOOKAHEAD]; 2],
+            cue_delay_len: 0,
+            cue_delay_pos: 0,
             input_sum: vec![0.0; MAX_FRAMES * 2].into_boxed_slice(),
             minus_sum: vec![0.0; MAX_FRAMES * 2].into_boxed_slice(),
             program_tap: vec![0.0; MAX_FRAMES * 2].into_boxed_slice(),
@@ -2493,7 +2500,8 @@ impl Rt {
         if self.limiter.rate() != clock.rate.max(1) {
             self.limiter = limiter::Limiter::new(MASTER_CEILING_DBFS, clock.rate.max(1));
         }
-        if p.master_limiter.load(Ordering::Relaxed) {
+        let limited = p.master_limiter.load(Ordering::Relaxed);
+        if limited {
             // The look-ahead (1.5 ms) only while a deck is loaded: the DJ
             // mix can sum and boost past full scale. Apps alone: zero latency.
             let want = p.decks.iter().any(|d| d.active.load(Ordering::Relaxed));
@@ -2506,18 +2514,50 @@ impl Rt {
             let (mix_t, lvl_t) = p.cue();
             let (m0, g0) = self.cue_now;
             let n = frames.max(1) as f32;
+            // Keep the delay line warm while monitoring direct PFL. When
+            // turning the blend knob away from pure cue, crossfade to the
+            // aligned tap over the same ramp as the cue/program gains.
+            let delay = if limited { self.limiter.latency() } else { 0 };
+            if self.cue_delay_len != delay {
+                self.cue_delay_len = delay;
+                self.cue_delay_pos = 0;
+                for line in &mut self.cue_delay {
+                    line[..delay].fill(0.0);
+                }
+            }
+            let align_from = u8::from(m0 > 0.0) as f32;
+            let align_to = u8::from(mix_t > 0.0) as f32;
             for (side, outc) in [cl, cr].into_iter().enumerate() {
                 let prog = if side == 0 { &*out_l } else { &*out_r };
                 let sum = &self.cue_sum[side * MAX_FRAMES..side * MAX_FRAMES + frames];
-                for i in 0..frames.min(outc.len()) {
+                let mut pos = self.cue_delay_pos;
+                for i in 0..frames {
                     let f = i as f32 / n;
                     let (m, g) = (m0 + (mix_t - m0) * f, g0 + (lvl_t - g0) * f);
-                    outc[i] = g * ((1.0 - m) * sum[i] + m * prog[i]);
+                    let mut sample = sum[i];
+                    if delay > 0 {
+                        let delayed = std::mem::replace(&mut self.cue_delay[side][pos], sample);
+                        pos += 1;
+                        if pos == delay {
+                            pos = 0;
+                        }
+                        let aligned = align_from + (align_to - align_from) * f;
+                        sample = (1.0 - aligned) * sample + aligned * delayed;
+                    }
+                    if let Some(out) = outc.get_mut(i) {
+                        *out = g * ((1.0 - m) * sample + m * prog[i]);
+                    }
                 }
                 finite_or_silent(outc);
                 self.out_level = self.out_level.max(peak(outc));
             }
+            if delay > 0 {
+                self.cue_delay_pos = (self.cue_delay_pos + frames) % delay;
+            }
             self.cue_now = (mix_t, lvl_t);
+        } else {
+            // A reconnected headphone output cannot replay an old cue.
+            self.cue_delay_len = 0;
         }
         // SAFETY (the three pushes): the callback is the only producer of
         // the meter, program and capture rings.

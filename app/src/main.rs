@@ -114,6 +114,7 @@ engine and machine
   omarchy-patch controllers status|reload                  MIDI & HID unit: devices and profiles
   omarchy-patch controllers import <mixxx.xml> [--write]     convert a Mixxx mapping to a Patch profile
   omarchy-patch engine start|status|upgrade|quit [--force]   the Patch service (gapless upgrade)
+  omarchy-patch engine deck-buffer [standard|responsive]    session-only deck render queue
   omarchy-patch service install|uninstall|status             start it with the session (systemd --user)
   omarchy-patch setup [profile standard|dj|podcast|live_coding|full | <switch> on|off]   what Patch does here
                                        (system_audio dj start_with_session bar themes; Ctrl+K too)
@@ -174,6 +175,12 @@ fn broadcast_config(
             "--password" => set(&mut v, "password"),
             "--key" => set(&mut v, "key"),
             "--picture" => set(&mut v, "picture"),
+            "--preset" => set(&mut v, "video_preset"),
+            "--video-bitrate" => {
+                if let Some(n) = val.and_then(|s| s.parse::<u64>().ok()) {
+                    v["video_bitrate"] = n.into();
+                }
+            }
             "--codec" => set(&mut v, "codec"),
             "--name" => set(&mut v, "name"),
             "--source" => set(&mut v, "source"),
@@ -409,6 +416,16 @@ fn main() -> anyhow::Result<()> {
         ["dj", "levels", mode] => return dj_cli::levels(Some(mode)),
         // The library's scanner and analyser (the engine starts it).
         ["librarian"] => return patch_engine::librarian::run().map_err(anyhow::Error::msg),
+        ["engine", "deck-buffer", rest @ ..] => {
+            if !matches!(rest, [] | ["standard" | "responsive"]) {
+                anyhow::bail!("engine deck-buffer [standard|responsive]");
+            }
+            let reply = patch_engine::client::call(&serde_json::json!({
+                "op": "deck-buffer", "mode": rest.first()
+            })).map_err(anyhow::Error::msg)?;
+            println!("{}", serde_json::to_string_pretty(&reply)?);
+            return Ok(());
+        }
         ["engine", "status"] => {
             match patch_engine::client::call(&serde_json::json!({"op": "status"})) {
                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
@@ -748,11 +765,18 @@ fn main() -> anyhow::Result<()> {
                 && s["picture_live"] != true
                 && !fed()
             {
-                println!(
-                    "no {} on screen: the picture is black until one is (omarchy-patch open {})",
-                    p.label(),
-                    p.surface()
-                );
+                if let Some(surface) = p.surface() {
+                    println!(
+                        "no {} on screen: the picture is black until one is (omarchy-patch open {})",
+                        p.label(),
+                        surface
+                    );
+                } else {
+                    println!(
+                        "no frames from {}: the picture is black until the output is online",
+                        p.label()
+                    );
+                }
             }
             return Ok(());
         }

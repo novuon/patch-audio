@@ -26,6 +26,7 @@ The same source list the Recorder offers:
 |---|---|---|
 | **Icecast** | Server (`http://host:8000`), Mount, User, Password | Speaks Icecast/HTTP (`icecast://…` under the hood). `https://` connects over TLS. A password with no user is sent as Icecast's `source`; any character works in either. |
 | **RTMP** | Server (`rtmp://host/app`) and Stream key | **H.264 video and AAC sound in an FLV stream** (Opus/MP3 selected here are sent as AAC); the picture is below. A whole ingest URL with the key in it works too, and `rtmps://`. |
+| **SRT** | Server (`srt://host:9000`) and optional Passphrase | **Low-latency MPEG-TS** (H.264 + AAC with picture, or audio only). Defaults to `mode=caller`; passphrases are masked in UI, status, and logs. |
 | **File** | A path (`~/Music/Patch Broadcast/set.ogg`) | A local recording of the same encode; useful to test a setup without a server. An existing file is never overwritten: the next free name is used (`set-2.ogg`), and the window shows it. |
 
 Codec (Opus, MP3, AAC), bitrate (96–256 kbps) and sample rate (44.1/48 kHz)
@@ -41,12 +42,13 @@ broadcast runs.
 A limiter keeps the coded audio just under full scale (peaks at −0.26 dBFS)
 so the encoder never clips; it never raises the level.
 
-## The picture (RTMP)
+## The picture (RTMP & SRT)
 
-YouTube and Twitch need a picture with the sound. An RTMP broadcast carries
-the **Performer** (the Broadcast DJ display, the audience picture) or the
-**Visualiser**, chosen under **Picture**, or **Sound only** for a server that
-takes that.
+YouTube and Twitch need a picture with the sound. An RTMP or SRT broadcast
+carries the **Performer** (the Broadcast DJ display, the audience picture),
+the **Visualiser**, a **Wayland monitor output** (such as the headless
+`STREAM` display or `DP-1`, captured natively via `wlr-screencopy` at up to
+**1920×1080 @ 60 fps**), or **Sound only** for a server that takes that.
 
 * It is the window as drawn — its generated stage with the controls on top,
   what the screen shows — scaled on the GPU to **1280×720**, letterboxed when
@@ -98,9 +100,27 @@ start, and `omarchy-patch broadcast status` says it too.
 omarchy-patch broadcast start icecast http://host:8000 --mount patch \
     --user source --password … --codec opus --bitrate 128
 omarchy-patch broadcast start rtmp rtmp://live.example/app --key STREAMKEY --name "Patch"
+omarchy-patch broadcast start rtmp rtmp://live.example/app --key STREAMKEY \
+    --picture output:STREAM --preset 1080p60
+omarchy-patch broadcast start srt srt://192.168.1.50:9000 --key PASSPHRASE \
+    --picture output:STREAM --preset 1080p60
 omarchy-patch broadcast start file ~/Music/Patch\ Broadcast/set.ogg
 omarchy-patch broadcast status        # one JSON line: state, uptime, level, …
 omarchy-patch broadcast stop          # finalize and print the outcome
+```
+
+## Standalone `patch-streamer` & Omarchy bar plugin
+
+`patch-streamer` is a standalone binary built directly from `crates/patch-broadcast`
+(no Slint or full Patch app required) that speaks the exact same `broadcast.sock`
+IPC protocol. Pair it with the Omarchy bar plugin in `plugins/patch.streamer/`
+for OBS-free desktop/virtual-display streaming right from the bar:
+
+```sh
+patch-streamer stream-display toggle   # start/stop headless 1080p60 STREAM display
+patch-streamer monitors                # list Hyprland outputs + STREAM status
+patch-streamer sources                 # list PipeWire audio sources
+patch-streamer start rtmp rtmp://live.example/app --picture output:STREAM --preset 1080p60 --key-stdin
 ```
 
 `start` returns once the destination has taken the stream ("broadcasting

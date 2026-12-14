@@ -250,12 +250,14 @@ export component SurfaceFrame inherits Rectangle {
     // A small window: a short header with the window's own name only
     // ("Mini Booth", not "DJ Booth · Mini Booth").
     in property <bool> slim;
-    property <length> head-h: root.slim ? Theme.row-h + Theme.s2 : Theme.header-h;
+    // Bare (held fullscreen): the content alone, edge to edge.
+    property <length> head-h: Host.bare ? 0px : root.slim ? Theme.row-h + Theme.s2 : Theme.header-h;
+    property <length> foot-h: Host.bare ? 0px : Theme.footer-h;
     background: see-through ? transparent : Theme.bg;
     // Absolute positioning (no layout) for the content area: surfaces pick
     // their responsive arrangement from the size the compositor gives them,
     // and must never feed their own size back into the frame.
-    SurfaceHeader {
+    if !Host.bare: SurfaceHeader {
         x: 0px;
         y: 0px;
         width: root.width;
@@ -267,17 +269,17 @@ export component SurfaceFrame inherits Rectangle {
     }
     // The note takes its row from the surface, so the surface fits what is
     // left instead of losing its top under the note.
-    property <length> note-h: Host.size-note != "" ? Theme.row-h + 8px : 0px;
+    property <length> note-h: Host.size-note != "" && !Host.bare ? Theme.row-h + 8px : 0px;
     Rectangle {
         x: 0px;
         y: root.head-h + root.note-h;
         width: root.width;
-        height: root.height - root.head-h - Theme.footer-h - root.note-h;
+        height: root.height - root.head-h - root.foot-h - root.note-h;
         clip: true;
         @children
     }
     // Too small to show everything: say so, and let the user choose.
-    if Host.size-note != "": Rectangle {
+    if Host.size-note != "" && !Host.bare: Rectangle {
         x: 0px;
         y: root.head-h;
         width: root.width;
@@ -294,7 +296,7 @@ export component SurfaceFrame inherits Rectangle {
             VerticalLayout { alignment: center; Button { text: "Keep small"; compact: true; clicked => { Host.keep-small(); } } }
         }
     }
-    StatusBar {
+    if !Host.bare: StatusBar {
         x: 0px;
         y: root.height - Theme.footer-h;
         width: root.width;

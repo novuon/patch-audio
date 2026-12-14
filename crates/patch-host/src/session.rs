@@ -44,6 +44,9 @@ pub trait SurfaceWindow: Sized + 'static {
     fn bind_host(&self, host: Weak<dyn HostOps>, surface: &str);
     /// The "too small to show everything" note ("" = it fits).
     fn set_size_note(&self, note: &str);
+    /// Held fullscreen by the compositor: the frame drops its header and
+    /// key hints.
+    fn set_bare(&self, bare: bool);
 }
 
 /// Commands a window can issue to its session host. `close` and `key` get
@@ -663,8 +666,12 @@ impl<U: HostedApp> Session<U> {
                     w.window().request_redraw();
                 }
                 drop(sizes);
+                // Held fullscreen (the Streamer's clean screen): no chrome,
+                // and no "too small" note on a picture that is streamed.
+                let bare = w.window().is_fullscreen();
+                w.set_bare(bare);
                 let note = match s.spec().instance(id) {
-                    Some((spec, _)) if !s.small_ok.borrow().contains(base) => {
+                    Some((spec, _)) if !bare && !s.small_ok.borrow().contains(base) => {
                         let (mw, mh) = minimum_size(id, spec.min_size);
                         let win = w.window();
                         let size = win.size().to_logical(win.scale_factor());

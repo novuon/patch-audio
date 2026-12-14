@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "patch.streamer",
+  "name": "Patch Streamer",
+  "version": "0.1.0",
+  "author": "patch",
+  "description": "Go live from the bar without OBS: stream a display, the virtual STREAM display or Patch visuals with PipeWire audio to RTMP (X, YouTube, Twitch), SRT, Icecast or a file.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Patch Streamer",
+    "description": "Go live to RTMP, SRT, Icecast or a file without OBS, with a live preview",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "license": "MIT"
+}

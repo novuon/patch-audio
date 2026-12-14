@@ -27,7 +27,7 @@
 //! Stereo-linked, preallocated, no allocation or locking: RT-safe.
 
 /// Longest look-ahead supported (1.5 ms at 192 kHz is 288 frames).
-const MAX_LOOKAHEAD: usize = 512;
+pub(crate) const MAX_LOOKAHEAD: usize = 512;
 
 pub struct Limiter {
     ceiling: f32,

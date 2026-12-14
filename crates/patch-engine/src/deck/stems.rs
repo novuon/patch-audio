@@ -21,6 +21,20 @@ pub struct Audio {
     pub lease: patch_stems::cache::Lease,
     pub render: Option<Renderer>,
 }
+impl Audio {
+    /// Share the immutable decoded stem PCM and cache lease with an
+    /// independent renderer state across variants in a single review.
+    pub fn try_clone_fresh(&self) -> Result<Self, String> {
+        Ok(Self {
+            source_path: self.source_path.clone(),
+            sources: self.sources.clone(),
+            ids: self.ids.clone(),
+            set: self.set.clone(),
+            lease: self.lease.try_clone()?,
+            render: None,
+        })
+    }
+}
 impl std::fmt::Debug for Audio {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StemAudio")
@@ -1387,5 +1401,25 @@ mod tests {
         let error = sh.stem_error.lock().unwrap().clone();
         let _ = std::fs::remove_dir_all(&root);
         panic!("stem error {error:?} was not cleared when the attached set landed");
+    }
+
+    #[test]
+    fn try_clone_fresh_shares_pcm_and_resets_renderer() {
+        let rate = 48_000u32;
+        let p = Pcm::from_samples(rate, [0.2f32, -0.2].repeat(1024));
+        let (mut stem_audio, root) = audio(&p);
+        stem_audio.render = Some(Renderer::new(rate, 2 * (stem_audio.sources.len() + 1)));
+        let cloned = stem_audio.try_clone_fresh().unwrap();
+        assert_eq!(cloned.source_path, stem_audio.source_path);
+        assert_eq!(cloned.ids, stem_audio.ids);
+        assert_eq!(cloned.set.id, stem_audio.set.id);
+        assert!(cloned.render.is_none(), "cloned review stems must start with a fresh renderer");
+        assert_eq!(cloned.sources.len(), stem_audio.sources.len());
+        for (a, b) in stem_audio.sources.iter().zip(&cloned.sources) {
+            assert!(Arc::ptr_eq(a, b), "cloned review stems must share immutable PCM buffers");
+        }
+        drop(cloned);
+        drop(stem_audio);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

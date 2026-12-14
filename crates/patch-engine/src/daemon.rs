@@ -364,6 +364,10 @@ struct Shared {
     trimmed: Mutex<[String; crate::MAX_DECKS]>,
     /// A transition plan running on the beat clock of its outgoing deck.
     plan: Mutex<Option<RunningPlan>>,
+    /// Recent slow stem review, measured on the session worker. (Read by
+    /// Auto Mix's final check only: its open stand-in has none.)
+    #[allow(dead_code)]
+    stem_review_ms: std::sync::atomic::AtomicU64,
     /// Display lanes: crossfader, faders A/B, then the decks' EQ knobs
     /// (A high, mid, low, filter, then B's): what the knobs show between
     /// a plan's steps, on the samples they sound at.
@@ -566,6 +570,12 @@ struct MicSetup {
     /// In the Patch Input mix (off: mix-minus, for a remote voice).
     #[serde(default = "send_default")]
     input_send: bool,
+    /// Follows the system microphone (Mic 1, and the other inputs of a
+    /// multichannel device chosen as a whole): choosing a microphone in the
+    /// bar or in Omarchy changes these lanes' source, never the lanes added
+    /// with "+" or a Remote voice.
+    #[serde(default)]
+    system: bool,
 }
 
 type VoiceSetup = patch_core::mic::Settings;
@@ -1185,6 +1195,7 @@ fn handle(s: &Shared, req: &Value) -> Result<Value, String> {
         "sequencer-sync" => op_sequencer_sync(s, req),
         "ping" => Ok(json!("pong")),
         "status" => op_status(s, req),
+        "deck-buffer" => deck_buffers(p, req["mode"].as_str()),
         // {"op":"report","why"?:…}: the DJ heard the last transition go
         // wrong. Everything about it goes to a file to work with (replay it:
         // omarchy-patch dj rehearse-report <file>).
@@ -1553,6 +1564,7 @@ pub fn run(names: &[&str]) -> Result<(), String> {
         trimmed: Mutex::new(Default::default()),
         plan: Mutex::new(None),
         visual_moves: Mutex::new(Default::default()),
+        stem_review_ms: std::sync::atomic::AtomicU64::new(23_000),
         auto: Mutex::new(AutoState::default()),
         eval: Mutex::new(Eval::default()),
         eq: Mutex::new(load_eq()),

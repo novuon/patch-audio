@@ -122,6 +122,9 @@ export global Host {
     // The window is smaller than the surface needs to show everything:
     // what to say ("" = it fits), and the two answers.
     in property <string> size-note;
+    // The compositor holds this window fullscreen (Patch Streamer's clean
+    // screen does, on STREAM): the content alone, no header or key hints.
+    in property <bool> bare;
     callback make-room();
     // Room for a surface that knows what it needs (the Mixer's console):
     // the window to this size (logical px), floating in the middle.

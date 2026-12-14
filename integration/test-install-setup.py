@@ -261,6 +261,17 @@ def main():
     case("fresh, no terminal, --profile standard: Standard", fresh, "--profile", "standard",
          expect=want(standard, "simple"))
     case("fresh, Enter through: Standard, its layout", fresh, tty=True, expect=want(standard, "simple"))
+    # The Patch Streamer widget's engine: installed on Omarchy (the widget
+    # itself comes from the plugin marketplace), never elsewhere.
+    for omarchy in (True, False):
+        with tempfile.TemporaryDirectory(prefix="patch-install-") as tmp:
+            box = Box(tmp, omarchy=omarchy, flavor="omarchy" if omarchy else "generic",
+                      pm=None if omarchy else "apt-get")
+            box.write(box.kit / "bin/patch-streamer", FAKE_BIN)
+            box.run("--profile", "standard")
+            got = (box.home / ".local/bin/patch-streamer").exists()
+            ok &= check(f"patch-streamer {'installed on Omarchy' if omarchy else 'left out elsewhere'}",
+                        got == omarchy, box.output[-400:])
     case("fresh, --profile dj: decks and the AI DJ, no stems download", fresh, "--profile", "dj",
          expect=want(dj, "ai-dj"))
 

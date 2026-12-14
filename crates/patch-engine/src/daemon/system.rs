@@ -308,6 +308,7 @@ pub(super) fn keeper(s: Arc<Shared>) {
     let watch = crate::events::Watch::new(crate::events::Interest::Structure).kickable();
     let exe = std::env::current_exe().ok();
     let mut setup = patch_core::setup::Watched::default();
+    let mut default_mic = DefaultHeld::default();
     loop {
         // The librarian keeps the library analysed (its own idle process),
         // while the DJ Booth is part of the setup.
@@ -374,6 +375,11 @@ pub(super) fn keeper(s: Arc<Shared>) {
                     let _ = select_input(&s, &source);
                 }
             }
+            if input_ready {
+                let owns_input = setup.get().system_audio
+                    && patch_core::ipc::runtime_dir().join("input-selection").exists();
+                keep_system_mic(&s, &mut default_mic, owns_input);
+            }
         }
         let (settling, recheck) = {
             let mut l = s.links.lock().unwrap();
@@ -387,6 +393,8 @@ pub(super) fn keeper(s: Arc<Shared>) {
             2 => 400,
             1 => 800,
             _ if settling || !watch.live => 500,
+            // A new default microphone, followed once it has held.
+            _ if default_mic.pending() => 1_000,
             _ => 30_000,
         };
         watch.wait(Duration::from_millis(wait));

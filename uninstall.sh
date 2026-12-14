@@ -43,6 +43,7 @@ if [[ -f $UNITS/patch-remote.service ]]; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
 rm -f "$PREFIX/bin/patch-remote" "$PREFIX/share/omarchy-patch/patch-remote-launch"
+rm -f "$PREFIX/bin/patch-streamer"
 
 # Patch's own devices (Patch, Program, Input, System Sounds and its
 # loopback) would otherwise stay until the next login.

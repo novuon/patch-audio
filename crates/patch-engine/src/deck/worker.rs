@@ -38,6 +38,11 @@ pub fn target_frames(rate: u32, quantum: usize) -> usize {
     let time = (rate as f64 * TARGET_SECONDS).ceil() as usize;
     time.max(4 * quantum).min(TARGET_FRAMES)
 }
+// The optional shorter queue is session-only. Each consumer independently
+// returns its worker to the ordinary target if the queue approaches empty.
+const STANDARD: u32 = 0;
+const RESPONSIVE: u32 = 1;
+const RECOVERED: u32 = 2;
 const RING_FRAMES: usize = 16384;
 /// The headphone audition's ring (stereo frames) and its fade-in.
 const AUDITION_FRAMES: usize = 8192;
@@ -171,6 +176,7 @@ pub struct Shared {
     /// Frames kept rendered ahead; 0: [`target_frames`] (set for the
     /// headroom measurement only).
     pub target_frames: std::sync::atomic::AtomicUsize,
+    buffer_mode: AtomicU32,
     /// The frames the callback takes per cycle (the graph quantum).
     pub quantum: std::sync::atomic::AtomicUsize,
     /// The fewest frames rendered ahead seen by the callback since the
@@ -230,6 +236,7 @@ impl Shared {
             underruns: AtomicU64::new(0),
             underruns_total: AtomicU64::new(0),
             target_frames: std::sync::atomic::AtomicUsize::new(0),
+            buffer_mode: AtomicU32::new(STANDARD),
             // Until the first cycle: the largest the target may need.
             quantum: std::sync::atomic::AtomicUsize::new(TARGET_FRAMES / 4),
             fill_min: std::sync::atomic::AtomicUsize::new(usize::MAX),
@@ -243,6 +250,44 @@ impl Shared {
             status: Mutex::default(),
             thread: OnceLock::new(),
         })
+    }
+
+    pub fn set_responsive(&self, on: bool) {
+        self.buffer_mode.store(if on { RESPONSIVE } else { STANDARD }, Ordering::Relaxed);
+        self.wake();
+    }
+
+    pub fn buffer_mode(&self) -> &'static str {
+        match self.buffer_mode.load(Ordering::Relaxed) {
+            RESPONSIVE => "responsive",
+            RECOVERED => "standard-after-low-fill",
+            _ => "standard",
+        }
+    }
+
+    pub fn render_target(&self, rate: u32) -> usize {
+        let fixed = self.target_frames.load(Ordering::Relaxed);
+        if fixed != 0 {
+            return fixed;
+        }
+        let quantum = self.quantum.load(Ordering::Relaxed);
+        if self.buffer_mode.load(Ordering::Relaxed) == RESPONSIVE {
+            // 1,280 frames at 48 kHz. Keep four graph cycles even on a
+            // large quantum, with the same upper bound as standard.
+            return (rate as usize * 2).div_ceil(75).max(4 * quantum).min(TARGET_FRAMES);
+        }
+        target_frames(rate, quantum)
+    }
+
+    fn protect_headroom(&self, fill: usize, quantum: usize) {
+        if fill < (2 * quantum).max(2 * CHUNK)
+            && self.buffer_mode.load(Ordering::Relaxed) == RESPONSIVE
+            && f64_load(&self.step) > 0.0
+        {
+            let _ = self.buffer_mode.compare_exchange(
+                RESPONSIVE, RECOVERED, Ordering::Relaxed, Ordering::Relaxed,
+            );
+        }
     }
 
     /// Queue a command for the worker and wake it. A track or stems handed
@@ -616,10 +661,7 @@ fn run(sh: Arc<Shared>) {
         // a paused deck rendered silence and rebuilt its status 250 times a
         // second (6 % of a core).
         let playing = t.playing;
-        let target = match sh.target_frames.load(Ordering::Relaxed) {
-            0 => target_frames(t.rate, sh.quantum.load(Ordering::Relaxed)),
-            set => set,
-        };
+        let target = sh.render_target(t.rate);
         while (playing && (sh.audio.len() / STRIDE < target || fresh < target)
             || !playing && fresh < CHUNK)
             && sh.audio.free() >= CHUNK * STRIDE + 64
@@ -948,8 +990,9 @@ impl Consumer {
         let n = l.len().min(r.len()).min(self.scratch.len() / STRIDE);
         sh.quantum.store(n, Ordering::Relaxed);
         if sh.rendering.load(Ordering::Acquire) {
-            sh.fill_min
-                .fetch_min(sh.audio.len() / STRIDE, Ordering::Relaxed);
+            let fill = sh.audio.len() / STRIDE;
+            sh.fill_min.fetch_min(fill, Ordering::Relaxed);
+            sh.protect_headroom(fill, n);
         }
         let rate = sh.rate.load(Ordering::Acquire).max(1);
         if rate != self.peak_rate {
@@ -1186,6 +1229,32 @@ mod tests {
         assert_eq!(target_frames(44_100, 128), 1897);
         assert_eq!(target_frames(48_000, 1024), 4096);
         assert_eq!(target_frames(96_000, 2048), TARGET_FRAMES);
+    }
+
+    #[test]
+    fn shorter_buffer_is_opt_in_and_recovers_before_an_underrun() {
+        let sh = Shared::new(48_000);
+        sh.quantum.store(256, Ordering::Relaxed);
+        assert_eq!(sh.render_target(48_000), 2064);
+        sh.set_responsive(true);
+        assert_eq!(sh.render_target(48_000), 1280);
+        sh.protect_headroom(0, 256); // still paused
+        assert_eq!(sh.buffer_mode(), "responsive");
+        sh.step.store(1.0f64.to_bits(), Ordering::Relaxed);
+        sh.protect_headroom(512, 256);
+        assert_eq!(sh.buffer_mode(), "responsive");
+        sh.protect_headroom(511, 256);
+        assert_eq!(sh.buffer_mode(), "standard-after-low-fill");
+        assert_eq!(sh.render_target(48_000), 2064);
+        sh.protect_headroom(4096, 256);
+        assert_eq!(sh.render_target(48_000), 2064);
+        sh.set_responsive(true);
+        sh.quantum.store(512, Ordering::Relaxed);
+        assert_eq!(sh.render_target(48_000), 2048);
+        sh.quantum.store(2048, Ordering::Relaxed);
+        assert_eq!(sh.render_target(96_000), TARGET_FRAMES);
+        sh.set_responsive(false);
+        assert_eq!(sh.buffer_mode(), "standard");
     }
 
     /// S2 (audit 2026-10-13): how close a playing deck's render buffer comes

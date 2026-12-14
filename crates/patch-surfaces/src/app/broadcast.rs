@@ -178,13 +178,14 @@ impl AudioApp {
                 matches!(snap["state"].as_str(), Some("connecting" | "live" | "reconnecting"))
             })
         };
-        let window = want.and_then(|p| {
+        let window = want.as_ref().and_then(|p| {
+            let surface = p.surface()?;
             let wins: Vec<PatchWindow> = self
                 .windows
                 .borrow()
                 .iter()
                 .filter_map(|w| w.upgrade())
-                .filter(|w| w.get_surface() == p.surface())
+                .filter(|w| w.get_surface() == surface)
                 .collect();
             let on_screen = wins.iter().position(|w| self.in_sight(w)).unwrap_or(0);
             wins.into_iter().nth(on_screen)
@@ -214,19 +215,25 @@ impl AudioApp {
     /// What the Broadcast window says about the picture, and whether all
     /// is well with it.
     fn bc_picture_note(&self, snap: &serde_json::Value, active: bool) -> (String, bool) {
-        use patch_broadcast::video::{FPS, HEIGHT, Picture, WIDTH};
-        let size = format!("{WIDTH}×{HEIGHT}, {FPS} fps");
+        use patch_broadcast::video::Picture;
         if active {
             let Some(p) = snap["picture"].as_str().and_then(Picture::parse) else {
                 return ("Sound only.".into(), true);
             };
+            let spec = p.default_spec();
+            let dims = snap["video_size"]
+                .as_str()
+                .map(|s| s.replace('x', "×"))
+                .unwrap_or_else(|| format!("{}×{}", spec.width, spec.height));
+            let fps = snap["video_fps"].as_u64().unwrap_or(spec.fps as u64);
+            let size = format!("{dims}, {fps} fps");
             let coder = match snap["video_encoder"].as_str() {
                 Some("h264_nvenc") => "H.264 on the GPU (NVENC)",
                 _ => "H.264 (x264)",
             };
             return if snap["picture_live"] == true {
                 (format!("{} on air · {size} · {coder}", p.label()), true)
-            } else {
+            } else if p.surface().is_some() {
                 (
                     format!(
                         "No {} on screen: the stream shows black. Show it, and keep it in view while you stream.",
@@ -234,16 +241,38 @@ impl AudioApp {
                     ),
                     false,
                 )
+            } else {
+                (
+                    format!(
+                        "{} is offline or not delivering frames: the stream shows black until it is online.",
+                        p.label()
+                    ),
+                    false,
+                )
             };
         }
         match Picture::parse(&self.bc.picture.borrow()) {
-            Some(p) => (
-                format!(
-                    "The {} goes out with the sound, as it is drawn: {size}, H.264. Keep it on screen while you stream.",
-                    p.label()
-                ),
-                true,
-            ),
+            Some(p) => {
+                let spec = p.default_spec();
+                let size = format!("{}×{}, {} fps", spec.width, spec.height, spec.fps);
+                if p.surface().is_some() {
+                    (
+                        format!(
+                            "The {} goes out with the sound, as it is drawn: {size}, H.264. Keep it on screen while you stream.",
+                            p.label()
+                        ),
+                        true,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} is captured directly over Wayland: {size}, H.264.",
+                            p.label()
+                        ),
+                        true,
+                    )
+                }
+            }
             None => (
                 "Sound only, for a server that takes that: YouTube and Twitch need a picture.".into(),
                 true,
