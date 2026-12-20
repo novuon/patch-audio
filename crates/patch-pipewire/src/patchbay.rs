@@ -1,15 +1,15 @@
-//! PipeWire MIDI patchbay (`Midi/Bridge` per-client splitting) and
-//! user-managed virtual sinks/sources (`pv_*`).
+//! The Router's MIDI tab, and the virtual outputs and inputs made there.
 //!
-//! Uses `pw-dump` for structured node/port/link discovery and exact numeric
-//! PipeWire port/link IDs for `pw-link`, avoiding name collisions across
-//! identical USB interfaces or duplicate ALSA clients.
+//! MIDI boxes follow the devices people own, not PipeWire's nodes: PipeWire
+//! puts every hardware MIDI port on one shared node. Each port's
+//! `object.path` names its owner before the last `:` (`…:client_14` for
+//! `…:client_14:playback_0`), for ALSA, Bluetooth and programs alike and in
+//! every PipeWire since 0.3, so ports with the same owner share a box.
 
 use patch_model::audio::{MidiGraph, MidiLink, MidiNode, MidiPort, VirtualDevice, VirtualKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::process::{Command, Stdio};
-
 
 /// A Router window is open. Only then is the whole graph read (`pw-dump`)
 /// for MIDI ports and virtual devices: on every graph change, in every Patch
@@ -29,499 +29,194 @@ pub fn set_wanted(on: bool) -> bool {
 /// the graph reader's next event (up to 10 s later).
 pub static FIRST_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const MAX_MIDI_NODES: usize = 64;
-const MAX_PORTS_PER_SIDE: usize = 32;
-const MAX_MIDI_LINKS: usize = 256;
-
-/// Safe, printable, single-line label without markup characters.
-pub fn sanitize_label(raw: &str, max_len: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_len));
-    let mut last_space = true;
-    for ch in raw.chars() {
-        let cleaned = if ch.is_control() || matches!(ch, '<' | '>' | '&') {
-            ' '
-        } else {
-            ch
-        };
-        if cleaned.is_whitespace() {
-            if !last_space {
-                out.push(' ');
-                last_space = true;
-            }
-        } else {
-            out.push(cleaned);
-            last_space = false;
-        }
-        if out.chars().count() >= max_len {
-            break;
-        }
-    }
-    out.trim().to_string()
-}
-
-/// Only virtual devices created by Patch (`pv_*`) may be destroyed.
-/// This prefix stays distinct from internal `patch.*` engine buses.
-pub fn is_managed_virtual_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("pv_") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.len() <= 60
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-/// Validate an optional user label for a virtual device.
-pub fn valid_virtual_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 40
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn midi_client_number(path: &str) -> Option<u32> {
-    let idx = path.find("client_")?;
-    let digits: String = path[idx + 7..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u32>().ok()
-}
-
-#[derive(Clone)]
-struct RawPort {
+/// One object of a `pw-dump`: its id and its properties.
+struct Obj<'a> {
     id: u64,
-    name: String,
-    label: String,
-    path: String,
+    props: &'a Value,
 }
 
-/// Split one PipeWire `Midi/Bridge` node into per-ALSA-client boxes (matching
-/// `qpwgraph`), keeping the real numeric PipeWire port IDs intact.
-fn split_midi_bridge(node_id: u64, fallback_label: &str, inputs: &[RawPort], outputs: &[RawPort]) -> Vec<MidiNode> {
-    // Key: (client_number_or_max, group_name)
-    let mut groups: BTreeMap<(u32, String), (Option<u32>, Vec<MidiPort>, Vec<MidiPort>)> =
-        BTreeMap::new();
-    let mut left_in = Vec::new();
-    let mut left_out = Vec::new();
-
-    for port in inputs {
-        if let Some((group_raw, port_tail)) = port.label.split_once(':') {
-            let group = sanitize_label(group_raw, 80);
-            let client = midi_client_number(&port.path);
-            let key = (client.unwrap_or(u32::MAX), group);
-            let entry = groups.entry(key).or_insert((client, Vec::new(), Vec::new()));
-            let tail = sanitize_label(port_tail, 80);
-            if entry.1.len() < MAX_PORTS_PER_SIDE {
-                entry.1.push(MidiPort {
-                    id: port.id,
-                    name: port.name.clone(),
-                    label: if tail.is_empty() { port.label.clone() } else { tail },
-                });
-            }
-        } else if left_in.len() < MAX_PORTS_PER_SIDE {
-            left_in.push(MidiPort {
-                id: port.id,
-                name: port.name.clone(),
-                label: port.label.clone(),
-            });
-        }
+impl<'a> Obj<'a> {
+    fn text(&self, key: &str) -> Option<&'a str> {
+        self.props.get(key)?.as_str().filter(|t| !t.is_empty())
     }
 
-    for port in outputs {
-        if let Some((group_raw, port_tail)) = port.label.split_once(':') {
-            let group = sanitize_label(group_raw, 80);
-            let client = midi_client_number(&port.path);
-            let key = (client.unwrap_or(u32::MAX), group);
-            let entry = groups.entry(key).or_insert((client, Vec::new(), Vec::new()));
-            let tail = sanitize_label(port_tail, 80);
-            if entry.2.len() < MAX_PORTS_PER_SIDE {
-                entry.2.push(MidiPort {
-                    id: port.id,
-                    name: port.name.clone(),
-                    label: if tail.is_empty() { port.label.clone() } else { tail },
-                });
-            }
-        } else if left_out.len() < MAX_PORTS_PER_SIDE {
-            left_out.push(MidiPort {
-                id: port.id,
-                name: port.name.clone(),
-                label: port.label.clone(),
-            });
-        }
+    fn number(&self, key: &str) -> Option<u64> {
+        self.props.get(key)?.as_u64()
     }
-
-    let mut out = Vec::new();
-    // People see the device's name; ALSA's client number only tells apart
-    // two devices of the same name ("Launchpad · 24", "Launchpad · 28").
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for (_, group) in groups.keys() {
-        *seen.entry(group.clone()).or_default() += 1;
-    }
-    for (idx, ((_, group), (client, ins, outs))) in groups.into_iter().enumerate() {
-        let name = match client {
-            Some(c) => format!("{c}:{group}"),
-            None => group.clone(),
-        };
-        let label = match client {
-            Some(c) if seen.get(&group).copied().unwrap_or(0) > 1 => format!("{group} · {c}"),
-            _ => group,
-        };
-        out.push(MidiNode {
-            id: format!("midi-{node_id}-{idx}"),
-            name,
-            label,
-            inputs: ins,
-            outputs: outs,
-        });
-    }
-    if !left_in.is_empty() || !left_out.is_empty() {
-        out.push(MidiNode {
-            id: format!("midi-{node_id}"),
-            name: fallback_label.to_string(),
-            label: fallback_label.to_string(),
-            inputs: left_in,
-            outputs: left_out,
-        });
-    }
-    out
 }
 
-/// Build the MIDI patchbay graph from `pw-dump` objects.
-///
-/// Filters to `Midi` media classes before applying any node cap so audio,
-/// video, or internal engine nodes can never crowd out MIDI devices.
-pub fn parse_midi_graph(objects: &[Value]) -> MidiGraph {
-    struct RawNode {
-        id: u64,
-        name: String,
-        label: String,
-        media_class: String,
-    }
+/// The dump's objects of one interface ("Node", "Port", "Link").
+fn objects<'a>(dump: &'a [Value], interface: &'a str) -> impl Iterator<Item = Obj<'a>> {
+    dump.iter().filter_map(move |o| {
+        let is = o.get("type")?.as_str()?.strip_prefix("PipeWire:Interface:")? == interface;
+        is.then_some(Obj { id: o.get("id")?.as_u64()?, props: o.pointer("/info/props")? })
+    })
+}
 
-    let mut midi_nodes: HashMap<u64, RawNode> = HashMap::new();
-    let mut node_order: Vec<u64> = Vec::new();
+/// A name from outside on one line: whitespace and control characters become
+/// single spaces.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
-    for obj in objects {
-        if obj.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
-            continue;
-        }
-        let Some(id) = obj.get("id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(props) = obj.get("info").and_then(|i| i.get("props")) else {
-            continue;
-        };
-        let media_class = props
-            .get("media.class")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !media_class.contains("Midi") {
-            continue;
-        }
-        let name = props
-            .get("node.name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let desc = props
-            .get("node.description")
-            .and_then(Value::as_str)
-            .or_else(|| props.get("node.nick").and_then(Value::as_str))
-            .unwrap_or(&name);
-        let label = sanitize_label(desc, 100);
-        let label = if label.is_empty() {
-            format!("MIDI {id}")
-        } else {
-            label
-        };
-        midi_nodes.insert(
-            id,
-            RawNode {
-                id,
-                name,
-                label,
-                media_class: media_class.to_string(),
-            },
-        );
-        node_order.push(id);
-    }
+/// A box being filled: one device's ports.
+struct Device {
+    title: String,
+    inputs: Vec<MidiPort>,
+    outputs: Vec<MidiPort>,
+}
 
-    let mut ports_by_node: HashMap<u64, (Vec<RawPort>, Vec<RawPort>)> = HashMap::new();
-    let mut midi_port_ids: HashMap<u64, &str> = HashMap::new();
+/// The MIDI devices, their ports and the cables between them, by name.
+pub fn midi_graph(dump: &[Value]) -> MidiGraph {
+    let midi: HashMap<u64, Obj> = objects(dump, "Node")
+        .filter(|n| n.text("media.class").is_some_and(|c| c.contains("Midi")))
+        .map(|n| (n.id, n))
+        .collect();
 
-    for obj in objects {
-        if obj.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Port") {
-            continue;
-        }
-        let Some(id) = obj.get("id").and_then(Value::as_u64) else {
+    let mut devices: BTreeMap<(u64, &str), Device> = BTreeMap::new();
+    for port in objects(dump, "Port") {
+        let Some(node) = port.number("node.id").and_then(|id| midi.get(&id)) else {
             continue;
         };
-        let Some(props) = obj.get("info").and_then(|i| i.get("props")) else {
-            continue;
-        };
-        let Some(node_id) = props.get("node.id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(node) = midi_nodes.get(&node_id) else {
-            continue;
-        };
-        let direction = props
-            .get("port.direction")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if direction != "in" && direction != "out" {
-            continue;
-        }
-        let port_name = props
-            .get("port.name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if port_name.is_empty() {
-            continue;
-        }
-        let node_name = props
-            .get("node.name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&node.name);
-        let full_name = if node_name.is_empty() {
-            port_name.to_string()
-        } else {
-            format!("{node_name}:{port_name}")
-        };
-        let path = props
-            .get("object.path")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let raw = RawPort {
-            id,
-            name: full_name,
-            label: sanitize_label(port_name, 80),
-            path,
-        };
-        let entry = ports_by_node.entry(node_id).or_default();
-        if direction == "in" {
-            entry.0.push(raw);
-            midi_port_ids.insert(id, "in");
-        } else {
-            entry.1.push(raw);
-            midi_port_ids.insert(id, "out");
-        }
-    }
-
-    let mut nodes = Vec::new();
-    for node_id in node_order {
-        if nodes.len() >= MAX_MIDI_NODES {
-            break;
-        }
-        let Some(raw) = midi_nodes.get(&node_id) else {
-            continue;
-        };
-        let Some((ins, outs)) = ports_by_node.get(&node_id) else {
-            continue;
-        };
-        if ins.is_empty() && outs.is_empty() {
-            continue;
-        }
-        if raw.media_class.contains("Midi/Bridge") {
-            for split in split_midi_bridge(raw.id, &raw.label, ins, outs) {
-                if nodes.len() >= MAX_MIDI_NODES {
-                    break;
-                }
-                nodes.push(split);
+        let Some(name) = port.text("port.name") else { continue };
+        let owner = port.text("object.path").and_then(|p| p.rsplit_once(':')).map_or("", |(owner, _)| owner);
+        // "Launchpad:Launchpad MIDI 1": the device, then its port.
+        let (title, label) = match port.text("port.alias").unwrap_or(name).split_once(':') {
+            Some((device, rest)) => {
+                let (device, rest) = (one_line(device), one_line(rest));
+                // The box already says the device's name.
+                let own = rest.strip_prefix(&device).and_then(|r| r.strip_prefix(' ')).unwrap_or(&rest).to_string();
+                (device, own)
             }
-        } else {
-            nodes.push(MidiNode {
-                id: format!("midi-{}", raw.id),
-                name: raw.name.clone(),
-                label: raw.label.clone(),
-                inputs: ins
-                    .iter()
-                    .take(MAX_PORTS_PER_SIDE)
-                    .map(|p| MidiPort {
-                        id: p.id,
-                        name: p.name.clone(),
-                        label: p.label.clone(),
-                    })
-                    .collect(),
-                outputs: outs
-                    .iter()
-                    .take(MAX_PORTS_PER_SIDE)
-                    .map(|p| MidiPort {
-                        id: p.id,
-                        name: p.name.clone(),
-                        label: p.label.clone(),
-                    })
-                    .collect(),
-            });
-        }
+            None => {
+                let title = ["node.description", "node.nick", "node.name"].iter().find_map(|k| node.text(k));
+                (one_line(title.unwrap_or("MIDI")), one_line(name))
+            }
+        };
+        let device = devices
+            .entry((node.id, owner))
+            .or_insert_with(|| Device { title, inputs: vec![], outputs: vec![] });
+        let side = match port.text("port.direction") {
+            Some("in") => &mut device.inputs,
+            Some("out") => &mut device.outputs,
+            _ => continue,
+        };
+        side.push(MidiPort {
+            id: port.id,
+            name: one_line(name),
+            label: if label.is_empty() { one_line(name) } else { label },
+        });
     }
+    devices.retain(|_, d| !(d.inputs.is_empty() && d.outputs.is_empty()));
 
-    // Collect only links whose endpoints appear in the retained MIDI nodes.
-    let mut visible_out = std::collections::HashSet::new();
-    let mut visible_in = std::collections::HashSet::new();
-    for n in &nodes {
-        for p in &n.outputs {
-            visible_out.insert(p.id);
-        }
-        for p in &n.inputs {
-            visible_in.insert(p.id);
-        }
+    // Two of the same controller: the number PipeWire gave each tells them
+    // apart. Anything else shows its name alone.
+    let mut named: HashMap<String, usize> = HashMap::new();
+    for d in devices.values() {
+        *named.entry(d.title.clone()).or_default() += 1;
     }
+    let mut nodes: Vec<MidiNode> = devices
+        .into_iter()
+        .map(|((node, owner), d)| {
+            let label = match owner.rsplit_once('_').and_then(|(_, n)| n.parse::<u32>().ok()) {
+                Some(n) if named[&d.title] > 1 => format!("{} · {n}", d.title),
+                _ => d.title.clone(),
+            };
+            MidiNode { id: format!("{node}/{owner}"), name: d.title, label, inputs: d.inputs, outputs: d.outputs }
+        })
+        .collect();
+    // By name, so a device keeps its place when another is plugged in.
+    nodes.sort_by_cached_key(|n| (n.label.to_lowercase(), n.id.clone()));
 
-    let mut links = Vec::new();
-    for obj in objects {
-        if links.len() >= MAX_MIDI_LINKS {
-            break;
-        }
-        if obj.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Link") {
-            continue;
-        }
-        let Some(id) = obj.get("id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(props) = obj.get("info").and_then(|i| i.get("props")) else {
-            continue;
-        };
-        let Some(out_port) = props.get("link.output.port").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(in_port) = props.get("link.input.port").and_then(Value::as_u64) else {
-            continue;
-        };
-        if visible_out.contains(&out_port) && visible_in.contains(&in_port) {
-            links.push(MidiLink {
-                id,
-                out_port,
-                in_port,
-            });
-        }
-    }
-
+    let shown = |id: u64, side: fn(&MidiNode) -> &[MidiPort]| nodes.iter().any(|n| side(n).iter().any(|p| p.id == id));
+    let links = objects(dump, "Link")
+        .filter_map(|l| {
+            Some(MidiLink {
+                id: l.id,
+                out_port: l.number("link.output.port")?,
+                in_port: l.number("link.input.port")?,
+            })
+        })
+        .filter(|l| shown(l.out_port, |n| &n.outputs) && shown(l.in_port, |n| &n.inputs))
+        .collect();
     MidiGraph { nodes, links }
 }
 
-/// Extract user-managed virtual audio devices (`pv_*`) from `pw-dump`.
-pub fn parse_virtual_devices(objects: &[Value]) -> Vec<VirtualDevice> {
-    let mut out = Vec::new();
-    for obj in objects {
-        if obj.get("type").and_then(Value::as_str) != Some("PipeWire:Interface:Node") {
-            continue;
-        }
-        let Some(id) = obj.get("id").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(props) = obj.get("info").and_then(|i| i.get("props")) else {
-            continue;
-        };
-        let name = props
-            .get("node.name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !is_managed_virtual_name(name) {
-            continue;
-        }
-        let media_class = props
-            .get("media.class")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let kind = if media_class.contains("Source") {
-            VirtualKind::Source
-        } else {
-            VirtualKind::Sink
-        };
-        let desc = props
-            .get("node.description")
-            .and_then(Value::as_str)
-            .unwrap_or(name);
-        out.push(VirtualDevice {
-            id,
-            name: name.to_string(),
-            label: sanitize_label(desc, 100),
-            kind,
-        });
-    }
-    out
+/// What a node name Patch gives a virtual device stands for: `pv_out_2` is
+/// an output, `pv_in_1` an input, every other name is not Patch's to touch.
+fn virtual_kind(name: &str) -> Option<VirtualKind> {
+    let (kind, number) = match name.strip_prefix(VIRTUAL_OUT) {
+        Some(n) => (VirtualKind::Sink, n),
+        None => (VirtualKind::Source, name.strip_prefix(VIRTUAL_IN)?),
+    };
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(kind)
 }
 
-fn pw_dump() -> Result<Vec<Value>, String> {
-    let output = Command::new("pw-dump")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("could not run pw-dump: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(sanitize_label(&err, 200));
-    }
-    serde_json::from_slice::<Vec<Value>>(&output.stdout)
-        .map_err(|e| format!("could not parse pw-dump: {e}"))
+const VIRTUAL_OUT: &str = "pv_out_";
+const VIRTUAL_IN: &str = "pv_in_";
+
+/// The virtual devices made in Patch that exist now.
+pub fn virtual_devices(dump: &[Value]) -> Vec<VirtualDevice> {
+    objects(dump, "Node")
+        .filter_map(|n| {
+            let name = n.text("node.name")?;
+            Some(VirtualDevice {
+                id: n.id,
+                kind: virtual_kind(name)?,
+                label: one_line(n.text("node.description").unwrap_or(name)),
+                name: name.to_string(),
+            })
+        })
+        .collect()
 }
 
-fn run_pw(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+/// Run one of PipeWire's tools and return what it printed.
+fn tool(program: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let done = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        let out = String::from_utf8_lossy(&output.stdout);
-        let msg = if !err.trim().is_empty() { err } else { out };
-        let clean = sanitize_label(&msg, 200);
-        return Err(if clean.is_empty() {
-            format!("{program} exited with {}", output.status)
-        } else {
-            clean
-        });
+        .map_err(|e| format!("{program}: {e}"))?;
+    if done.status.success() {
+        return Ok(done.stdout);
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let said = one_line(&String::from_utf8_lossy(&done.stderr));
+    Err(if said.is_empty() { format!("{program}: {}", done.status) } else { said })
 }
 
-/// Read both the live MIDI patchbay and user-managed virtual devices in one `pw-dump`.
+fn dump() -> Result<Vec<Value>, String> {
+    serde_json::from_slice(&tool("pw-dump", &[])?).map_err(|e| format!("pw-dump: {e}"))
+}
+
+/// The MIDI graph and the virtual devices, from one look at PipeWire.
 pub fn read_live() -> Result<(MidiGraph, Vec<VirtualDevice>), String> {
-    let objects = pw_dump()?;
-    Ok((parse_midi_graph(&objects), parse_virtual_devices(&objects)))
+    let dump = dump()?;
+    Ok((midi_graph(&dump), virtual_devices(&dump)))
 }
 
-/// Connect two PipeWire MIDI ports using their exact numeric port IDs.
+/// Patch a MIDI output to a MIDI input. The window may be a moment behind:
+/// both ports must still be in the MIDI graph, on the right sides.
 pub fn connect_midi_ports(out_port: u64, in_port: u64) -> Result<(), String> {
-    let objects = pw_dump()?;
-    let find_dir = |target: u64| -> Option<&str> {
-        objects.iter().find_map(|obj| {
-            (obj.get("type").and_then(Value::as_str) == Some("PipeWire:Interface:Port")
-                && obj.get("id").and_then(Value::as_u64) == Some(target))
-            .then(|| {
-                obj.get("info")
-                    .and_then(|i| i.get("props"))
-                    .and_then(|p| p.get("port.direction"))
-                    .and_then(Value::as_str)
-            })
-            .flatten()
-        })
-    };
-    if find_dir(out_port) != Some("out") {
-        return Err("source MIDI port not found".into());
+    let now = midi_graph(&dump()?);
+    let has_out = now.nodes.iter().flat_map(|n| &n.outputs).any(|p| p.id == out_port);
+    let has_in = now.nodes.iter().flat_map(|n| &n.inputs).any(|p| p.id == in_port);
+    if !has_out || !has_in {
+        return Err("that MIDI device is gone".into());
     }
-    if find_dir(in_port) != Some("in") {
-        return Err("target MIDI port not found".into());
-    }
-    let a = out_port.to_string();
-    let b = in_port.to_string();
-    run_pw("pw-link", &[&a, &b])?;
-    Ok(())
+    tool("pw-link", &[&out_port.to_string(), &in_port.to_string()]).map(drop)
 }
 
-/// Disconnect a PipeWire link by its exact numeric link ID.
-pub fn disconnect_link(link_id: u64) -> Result<(), String> {
-    let id = link_id.to_string();
-    run_pw("pw-link", &["-d", &id])?;
-    Ok(())
+/// Remove a MIDI cable. PipeWire gives a freed id to the next object, which
+/// may be an audio cable: only a link still between two MIDI ports is cut.
+pub fn disconnect_midi_link(link: u64) -> Result<(), String> {
+    if midi_graph(&dump()?).links.iter().all(|l| l.id != link) {
+        return Ok(()); // already gone
+    }
+    tool("pw-link", &["-d", &link.to_string()]).map(drop)
 }
-
 
 /// Where Patch keeps the virtual devices the user made: a PipeWire drop-in,
 /// so PipeWire itself creates them again at every start (login, restart),
@@ -550,7 +245,7 @@ fn saved_virtuals() -> Vec<(String, String, VirtualKind)> {
                 _ => VirtualKind::Sink,
             };
             let label = f.next()?.to_string();
-            is_managed_virtual_name(&name).then_some((name, label, kind))
+            virtual_kind(&name).is_some().then_some((name, label, kind))
         })
         .collect()
 }
@@ -599,8 +294,8 @@ fn write_virtuals(list: &[(String, String, VirtualKind)]) -> Result<(), String> 
 pub fn create_virtual_device(kind: VirtualKind, label: Option<&str>) -> Result<VirtualDevice, String> {
     let mut list = saved_virtuals();
     let (word, prefix) = match kind {
-        VirtualKind::Sink => ("Virtual Output", "pv_out_"),
-        VirtualKind::Source => ("Virtual Input", "pv_in_"),
+        VirtualKind::Sink => ("Virtual Output", VIRTUAL_OUT),
+        VirtualKind::Source => ("Virtual Input", VIRTUAL_IN),
     };
     let n = (1..).find(|n| !list.iter().any(|(name, _, _)| name == &format!("{prefix}{n}"))).unwrap_or(1);
     let name = format!("{prefix}{n}");
@@ -609,36 +304,21 @@ pub fn create_virtual_device(kind: VirtualKind, label: Option<&str>) -> Result<V
         Some(_) => return Err("a name of 1 to 40 characters".into()),
         None => format!("{word} {n}"),
     };
-    run_pw("pw-cli", &["create-node", "adapter", &virtual_props(&name, &label, kind)])?;
+    tool("pw-cli", &["create-node", "adapter", &virtual_props(&name, &label, kind)])?;
     list.push((name.clone(), label.clone(), kind));
     write_virtuals(&list)?;
     Ok(VirtualDevice { id: 0, name, label, kind })
 }
 
-/// Destroy a virtual device created by Patch (`pv_*` only).
+/// Remove a virtual device made in Patch, now and from the saved ones.
 pub fn destroy_virtual_device(node_id: u64) -> Result<(), String> {
-    let objects = pw_dump()?;
-    let target = objects.iter().find(|obj| {
-        obj.get("type").and_then(Value::as_str) == Some("PipeWire:Interface:Node")
-            && obj.get("id").and_then(Value::as_u64) == Some(node_id)
-    });
-    let Some(target) = target else {
-        return Err("virtual device not found".into());
+    let Some(device) = virtual_devices(&dump()?).into_iter().find(|d| d.id == node_id) else {
+        return Err("that virtual device is gone".into());
     };
-    let name = target
-        .get("info")
-        .and_then(|i| i.get("props"))
-        .and_then(|p| p.get("node.name"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !is_managed_virtual_name(name) {
-        return Err("refusing to destroy a node Patch did not create as a virtual device".into());
-    }
-    let id = node_id.to_string();
-    run_pw("pw-cli", &["destroy", &id])?;
-    let name = name.to_string();
-    let list: Vec<_> = saved_virtuals().into_iter().filter(|(n, _, _)| *n != name).collect();
-    write_virtuals(&list)
+    tool("pw-cli", &["destroy", &node_id.to_string()])?;
+    let mut saved = saved_virtuals();
+    saved.retain(|(name, _, _)| *name != device.name);
+    write_virtuals(&saved)
 }
 
 #[cfg(test)]
@@ -646,103 +326,99 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn splits_midi_bridge_into_per_alsa_client_boxes_and_preserves_port_ids() {
-        let mut objects = Vec::new();
-        // Add 60 unrelated video/audio nodes BEFORE the MIDI bridge to prove
-        // non-MIDI nodes never crowd out MIDI nodes.
-        for i in 1..=60u64 {
-            objects.push(json!({
-                "id": i,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": { "node.name": format!("cam-{i}"), "media.class": "Video/Source" } }
-            }));
-        }
-        objects.push(json!({
-            "id": 100,
-            "type": "PipeWire:Interface:Node",
-            "info": { "props": { "node.name": "Midi-Bridge", "node.description": "Midi-Bridge", "media.class": "Midi/Bridge" } }
-        }));
-        objects.push(json!({
-            "id": 201,
-            "type": "PipeWire:Interface:Port",
-            "info": { "props": { "node.id": 100, "port.direction": "out", "port.name": "UMC404HD 192k:capture_0", "object.path": "alsa:seq:client_16:port_0" } }
-        }));
-        objects.push(json!({
-            "id": 202,
-            "type": "PipeWire:Interface:Port",
-            "info": { "props": { "node.id": 100, "port.direction": "in", "port.name": "UMC404HD 192k:playback_0", "object.path": "alsa:seq:client_16:port_0" } }
-        }));
-        objects.push(json!({
-            "id": 203,
-            "type": "PipeWire:Interface:Port",
-            "info": { "props": { "node.id": 100, "port.direction": "in", "port.name": "Midi Through:playback_0", "object.path": "alsa:seq:client_14:port_0" } }
-        }));
-        objects.push(json!({
-            "id": 500,
-            "type": "PipeWire:Interface:Link",
-            "info": { "props": { "link.output.port": 201, "link.input.port": 203 } }
-        }));
+    fn obj(interface: &str, id: u64, props: Value) -> Value {
+        json!({ "id": id, "type": format!("PipeWire:Interface:{interface}"), "info": { "props": props } })
+    }
 
-        let graph = parse_midi_graph(&objects);
-        assert_eq!(graph.nodes.len(), 2);
-        assert_eq!(graph.nodes[0].label, "Midi Through");
-        assert_eq!(graph.nodes[0].inputs.len(), 1);
-        assert_eq!(graph.nodes[0].inputs[0].id, 203);
-        assert_eq!(graph.nodes[1].label, "UMC404HD 192k");
-        assert_eq!(graph.nodes[1].outputs[0].id, 201);
-        assert_eq!(graph.nodes[1].inputs[0].id, 202);
-        assert_eq!(graph.links, vec![MidiLink { id: 500, out_port: 201, in_port: 203 }]);
+    /// A port as PipeWire's ALSA sequencer bridge describes it.
+    fn alsa(id: u64, client: u32, device: &str, port: &str, dir: &str) -> Value {
+        let side = if dir == "in" { "playback" } else { "capture" };
+        obj("Port", id, json!({
+            "node.id": 40, "port.direction": dir,
+            "port.name": format!("{device}: {port} ({side})"),
+            "port.alias": format!("{device}:{port}"),
+            "object.path": format!("alsa:seq:default:client_{client}:{side}_0"),
+        }))
+    }
+
+    fn hardware() -> Vec<Value> {
+        vec![
+            obj("Node", 40, json!({ "node.name": "Midi-Bridge", "media.class": "Midi/Bridge" })),
+            alsa(41, 14, "Midi Through", "Midi Through Port-0", "in"),
+            alsa(42, 14, "Midi Through", "Midi Through Port-0", "out"),
+            alsa(43, 28, "Launchpad", "Launchpad MIDI 1", "out"),
+        ]
+    }
+
+    fn labels(g: &MidiGraph) -> Vec<&str> {
+        g.nodes.iter().map(|n| n.label.as_str()).collect()
     }
 
     #[test]
-    fn managed_virtual_device_guard_rejects_system_and_patch_buses() {
-        assert!(is_managed_virtual_name("pv_sink_1a2b"));
-        assert!(is_managed_virtual_name("pv_obs-feed_00ff"));
-        assert!(!is_managed_virtual_name("patch"));
-        assert!(!is_managed_virtual_name("patch.program"));
-        assert!(!is_managed_virtual_name("alsa_output.usb-Focusrite"));
-        assert!(!is_managed_virtual_name("pv_"));
-        assert!(!is_managed_virtual_name("pv_bad/name"));
+    fn each_hardware_device_is_a_box_with_short_port_names() {
+        let g = midi_graph(&hardware());
+        assert_eq!(labels(&g), ["Launchpad", "Midi Through"]);
+        assert_eq!(g.nodes[0].outputs[0].label, "MIDI 1");
+        assert!(g.nodes[0].inputs.is_empty());
+        assert_eq!((g.nodes[1].inputs[0].id, g.nodes[1].outputs[0].id), (41, 42));
+        assert_eq!(g.nodes[1].inputs[0].label, "Port-0");
     }
 
     #[test]
-    fn parses_virtual_devices_and_sanitizes_markup() {
-        let objects = vec![
-            json!({
-                "id": 701,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "node.name": "pv_obs_1234",
-                    "node.description": "<b>OBS</b> & Mix",
-                    "media.class": "Audio/Sink"
-                } }
-            }),
-            json!({
-                "id": 702,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "node.name": "pv_mic_5678",
-                    "node.description": "Virtual Mic",
-                    "media.class": "Audio/Source"
-                } }
-            }),
-            json!({
-                "id": 703,
-                "type": "PipeWire:Interface:Node",
-                "info": { "props": {
-                    "node.name": "patch",
-                    "node.description": "Patch",
-                    "media.class": "Audio/Sink"
-                } }
-            }),
+    fn only_devices_of_the_same_name_show_their_number() {
+        let mut d = hardware();
+        d.push(alsa(44, 132, "Launchpad", "Launchpad MIDI 1", "out"));
+        assert_eq!(labels(&midi_graph(&d)), ["Launchpad · 132", "Launchpad · 28", "Midi Through"]);
+    }
+
+    #[test]
+    fn bluetooth_midi_is_one_box_under_its_own_name() {
+        let d = [
+            obj("Node", 50, json!({ "node.name": "bluez_midi.server", "node.description": "BLE MIDI 1", "media.class": "Midi/Bridge" })),
+            obj("Port", 51, json!({ "node.id": 50, "port.direction": "in", "port.name": "in", "port.alias": "in", "object.path": "bluez_midi.server:input_0" })),
+            obj("Port", 52, json!({ "node.id": 50, "port.direction": "out", "port.name": "out", "port.alias": "out", "object.path": "bluez_midi.server:output_0" })),
         ];
-        let v = parse_virtual_devices(&objects);
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[0].id, 701);
-        assert_eq!(v[0].kind, VirtualKind::Sink);
-        assert_eq!(v[0].label, "b OBS /b Mix");
-        assert_eq!(v[1].id, 702);
-        assert_eq!(v[1].kind, VirtualKind::Source);
+        let g = midi_graph(&d);
+        assert_eq!(labels(&g), ["BLE MIDI 1"]);
+        assert_eq!((g.nodes[0].inputs.len(), g.nodes[0].outputs.len()), (1, 1));
+    }
+
+    #[test]
+    fn audio_ports_and_cables_stay_out() {
+        let mut d = hardware();
+        d.extend([
+            obj("Node", 60, json!({ "node.name": "speakers", "media.class": "Audio/Sink" })),
+            obj("Port", 61, json!({ "node.id": 60, "port.direction": "in", "port.name": "playback_FL", "object.path": "alsa:pcm:0:playback_0" })),
+            obj("Port", 62, json!({ "node.id": 60, "port.direction": "out", "port.name": "monitor_FL", "object.path": "alsa:pcm:0:monitor_0" })),
+            obj("Link", 70, json!({ "link.output.port": 43, "link.input.port": 41 })),
+            obj("Link", 71, json!({ "link.output.port": 62, "link.input.port": 61 })),
+        ]);
+        let g = midi_graph(&d);
+        assert_eq!(labels(&g), ["Launchpad", "Midi Through"]);
+        assert_eq!(g.links, [MidiLink { id: 70, out_port: 43, in_port: 41 }]);
+    }
+
+    #[test]
+    fn only_virtual_devices_made_in_patch_are_listed() {
+        let node = |id, name: &str, title: &str| {
+            obj("Node", id, json!({ "node.name": name, "node.description": title, "media.class": "Audio/Sink" }))
+        };
+        let d = [
+            node(80, "pv_out_2", "R&B\n feed"),
+            node(81, "pv_in_1", "Virtual Input 1"),
+            node(82, "patch", "Patch"),
+            node(83, "pv_out_", "x"),
+            node(84, "pv_out_2b", "x"),
+            node(85, "alsa_output.usb", "x"),
+        ];
+        let v: Vec<_> = virtual_devices(&d).into_iter().map(|v| (v.id, v.kind, v.label)).collect();
+        assert_eq!(v, [(80, VirtualKind::Sink, "R&B feed".into()), (81, VirtualKind::Source, "Virtual Input 1".into())]);
+    }
+
+    /// Reads this machine's PipeWire; changes nothing.
+    #[test]
+    #[ignore = "needs a running PipeWire"]
+    fn live_graph() {
+        println!("{:#?}", read_live().unwrap());
     }
 }

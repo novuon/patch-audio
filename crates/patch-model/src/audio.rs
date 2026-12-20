@@ -293,7 +293,7 @@ pub struct MidiPort {
     pub label: String,
 }
 
-/// A PipeWire MIDI node (with `Midi/Bridge` split per ALSA client).
+/// A MIDI device or program with its ports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MidiNode {
     pub id: String,

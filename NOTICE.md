@@ -45,6 +45,37 @@ by ChrisBuilds, MIT) and [fontdue](https://github.com/mooman219/fontdue)
 (MIT/Apache-2.0/Zlib). `cargo metadata` lists them all with their
 licences.
 
+## PipeRoute
+
+The Router's MIDI tab and its virtual devices were inspired by
+[PipeRoute](https://github.com/ekollof/piperoute) by Emiel Kollof. Patch
+0.8.10 and 0.8.11 contain code adapted from it (the MIDI device grouping in
+`crates/patch-pipewire/src/patchbay.rs` and the tooltip text helper in
+`integration/omarchy-shell/PatchSection.qml`), since replaced by Patch's own.
+PipeRoute's licence:
+
+> MIT License
+>
+> Copyright (c) 2026 Emiel Kollof
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 ## What this means for a binary
 
 A normal build links Rubber Band and FFTW (GPL-2.0-or-later) and Slint,

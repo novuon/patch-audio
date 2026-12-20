@@ -2954,7 +2954,7 @@ impl AudioProvider for PipeWireAudioProvider {
     }
 
     fn disconnect_midi(&mut self, link_id: u64) -> Result<(), String> {
-        patchbay::disconnect_link(link_id)?;
+        patchbay::disconnect_midi_link(link_id)?;
         if let Ok((midi, virtuals)) = patchbay::read_live() {
             self.midi = midi;
             self.virtuals = virtuals;

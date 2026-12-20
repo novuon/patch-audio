@@ -110,18 +110,10 @@ Column {
     if (!outputProc.running) outputProc.running = true
   }
 
-  // Strip angle brackets, ampersands and control chars before dynamic names
-  // reach Qt tooltips (which otherwise auto-detect rich-text markup).
-  function plainTooltip(value) {
-    var text = String(value === undefined || value === null ? "" : value)
-    var out = ""
-    for (var i = 0; i < text.length && out.length < 240; i++) {
-      var ch = text.charAt(i)
-      var code = text.charCodeAt(i)
-      if (ch === "<" || ch === ">" || ch === "&" || code < 32 || code === 127) out += " "
-      else out += ch
-    }
-    return out.replace(/\s+/g, " ").trim()
+  // Qt reads a tooltip with tags in it as rich text. Layout and track names
+  // are shown as typed: look-alike brackets cannot open a tag.
+  function plainTooltip(words) {
+    return `${words ?? ""}`.replace(/</g, "‹").replace(/>/g, "›").replace(/\s+/g, " ")
   }
 
   function closeAllThen(layoutId) {
