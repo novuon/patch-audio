@@ -110,6 +110,7 @@ pub(super) fn op_mic(s: &Shared, req: &Value) -> Result<Value, String> {
                         m.monitor = false;
                     }
                     if let Some(monitor) = req["monitor"].as_bool() {
+                        agent_hold::taken_over(name, agent_hold::Why::Mix);
                         m.monitor = monitor;
                     }
                     if remote && let Some(input_send) = req["input_send"].as_bool() {
@@ -199,6 +200,9 @@ pub(super) fn op_mic_monitor(s: &Shared, req: &Value) -> Result<Value, String> {
     let p = &*s.params;
         let channel = req["channel"].as_str().ok_or("no input channel")?;
         let on = req["on"].as_bool().ok_or("no monitoring setting")?;
+        if req["agent"] != true {
+            agent_hold::taken_over(channel, agent_hold::Why::Mix);
+        }
         let c = p.channel(channel).filter(|_| channel.starts_with("mic-")).ok_or("unknown input channel")?;
         let mut mics = s.mics.lock().unwrap();
         let mic = mics.get_mut(channel).ok_or("input channel has no source")?;

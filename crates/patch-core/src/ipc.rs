@@ -64,6 +64,7 @@ impl Request {
                     "user" => crate::command::Origin::User,
                     "cli" => crate::command::Origin::Cli,
                     "ai" => crate::command::Origin::Ai,
+                    "agent" => crate::command::Origin::Agent,
                     _ => return None,
                 };
                 Request::Command {
@@ -99,6 +100,7 @@ impl Request {
                     crate::command::Origin::User => "user",
                     crate::command::Origin::Cli => "cli",
                     crate::command::Origin::Ai => "ai",
+                    crate::command::Origin::Agent => "agent",
                 }
             ),
             Request::Query(q) => format!("query {q}"),

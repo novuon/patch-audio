@@ -18,6 +18,9 @@ fn program_levels(m: &metering::Metering) -> [f32; 2] {
 
 impl AudioApp {
     pub(super) fn tick(&self, t: f64) {
+        if let Some(w) = self.windows.borrow().iter().find_map(|w| w.upgrade()) {
+            crate::overview::set_lines(w.global::<Theme>().get_blueprint());
+        }
         self.plugins_tick();
         self.glide_player();
         self.stem_views.borrow_mut().retain(|v| v.alive());
@@ -191,6 +194,7 @@ impl AudioApp {
             }
         }
         drop(clips);
+        self.router_levels(t, &meter_order, &m.strips.iter().map(|b| b.level).collect::<Vec<_>>());
         // The console's buses: level falls 24 dB/s, the peak 8 dB/s.
         {
             let mut held = self.bus_meter.borrow_mut();
@@ -551,8 +555,10 @@ impl AudioApp {
         let timing = frame.timing.as_ref().map(|t| match t.reference {
             MeterReference::Output => (
                 format!(
-                    "OUTPUT · {:.0} ms · {} · trim {} ms",
-                    t.latency_ms,
+                    "OUTPUT · {:.0} ms{} · {} · trim {} ms",
+                    t.latency_ms.abs(),
+                    // The screen is slower than the sound.
+                    if t.latency_ms <= -0.5 { " ahead" } else { "" },
                     latency_level(t.level),
                     crate::num::signed(t.trim_ms, 0)
                 ),
@@ -899,7 +905,23 @@ impl AudioApp {
                 self.deck_loops.get()[i]
             };
             let t = w.global::<Theme>();
-            let colors = crate::scope::Colors {
+            // A scaled stream preview resamples the moving stroke grid again,
+            // producing travelling bands. Keep the ink palette but use a
+            // continuous envelope in Mini Booth.
+            let mini_ink = t.get_blueprint() && w.get_surface() == "dj-mini";
+            // Blueprint: the waveform in the ink alone, lows faint, highs
+            // full, on the ground.
+            let colors = if t.get_blueprint() { let ink = t.get_ink(); crate::scope::Colors {
+                bg: t.get_bg_deeper(),
+                low: ink.mix(&t.get_bg_deeper(), 0.3),
+                mid: ink.mix(&t.get_bg_deeper(), 0.6),
+                high: ink,
+                beat: t.get_border(),
+                bar: t.get_text_dim(),
+                accent: t.get_accent(),
+                clip: t.get_error(),
+                lines: !mini_ink,
+            } } else { crate::scope::Colors {
                 bg: t.get_bg_deeper(),
                 // Grey body and mids; the highs (the bright core) the accent
                 // blended into the well: a deeper crimson on dark, a softer
@@ -912,7 +934,8 @@ impl AudioApp {
                 bar: t.get_text_dim(),
                 accent: t.get_accent(),
                 clip: t.get_error(),
-            };
+                lines: false,
+            } };
             // A strip of 16 s drawn around an anchor, shifted on the GPU as
             // the playhead moves (redrawing 8 s around it each frame cost a
             // tenth of a core); drawn again only when the playhead leaves
@@ -920,17 +943,21 @@ impl AudioApp {
             let d = w.global::<DjState>();
             let anchor = self.scope_anchor.borrow().get(i).copied().flatten();
             let near = anchor.filter(|a| (at - a).abs() < 3.5);
-            // A new anchor on the strip's own pixel grid (one detail column
-            // per pixel): the redrawn strip's columns are those of the one
-            // it replaces, where an anchor between them redrew every peak
-            // a fraction of a column over, a twitch every 3.5 s.
-            let px = SCOPE_STRIP_S / 2400.0;
-            let anchor = near.unwrap_or((at / px).round() * px);
+            // A new anchor on the strip's own pixel grid: the redrawn
+            // strip's columns are those of the one it replaces, where an
+            // anchor between them redrew every peak a fraction of a column
+            // over, a twitch at every redraw. Whole steps of ANCHOR_S are on
+            // it in every window (they share the anchor, not the width).
+            let step = crate::scope::ANCHOR_S;
+            let anchor = near.unwrap_or((at / step).round() * step);
+            // Blueprint's strokes only stay even unscaled: as wide as shown.
+            let strip_w = if t.get_blueprint() { crate::scope::strip_width(d.get_scope_px()) } else { 2400 };
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 (
                     &path,
+                    strip_w,
                     anchor.to_bits(),
                     format!(
                         "{grid:?}{cues:?}{looping:?}{loop_on}{:?}",
@@ -939,6 +966,7 @@ impl AudioApp {
                     colors.bg.as_argb_encoded(),
                     colors.accent.as_argb_encoded(),
                     colors.high.as_argb_encoded(),
+                    colors.mid.as_argb_encoded(),
                 )
                     .hash(&mut h);
                 (h.finish() as i64 & 0x7fff_ffff) as i32
@@ -948,6 +976,8 @@ impl AudioApp {
             // pulse on the beat in the deck); 0 without a grid.
             let beat = grid.map_or(0.0, |(bpm, ..)| (60.0 / bpm / (SCOPE_STRIP_S / 2.0)) as f32);
             match i { 0 => d.set_scope_a_beat(beat), 1 => d.set_scope_b_beat(beat), 2 => d.set_scope_c_beat(beat), _ => d.set_scope_d_beat(beat) }
+            // Keep this shift on redraw too. The new anchor can be up to
+            // two seconds from the playhead, even on the first frame.
             let shift = ((anchor - at) / SCOPE_STRIP_S) as f32;
             // Over budget, the governor's every 2nd or 3rd frame holds.
             let every_frame = self.budget.level() == 0;
@@ -975,11 +1005,10 @@ impl AudioApp {
                 looping,
                 loop_on,
                 playhead: false,
-                style: self.scope_style.get(),
+                style: if mini_ink { crate::scope::Style::Smooth } else { self.scope_style.get() },
             };
-            let img = slint::Image::from_rgba8(crate::scope::render(2400, 112, &view, &colors));
+            let img = slint::Image::from_rgba8(crate::scope::render(strip_w, 112, &view, &colors));
             match i { 0 => d.set_scope_a(img), 1 => d.set_scope_b(img), 2 => d.set_scope_c(img), _ => d.set_scope_d(img) }
-            match i { 0 => d.set_scope_a_shift(0.0), 1 => d.set_scope_b_shift(0.0), 2 => d.set_scope_c_shift(0.0), _ => d.set_scope_d_shift(0.0) }
         }
     }
 }

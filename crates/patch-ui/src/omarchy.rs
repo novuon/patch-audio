@@ -36,6 +36,9 @@ pub struct Palette {
     pub code_control: Color,
     pub code_string: Color,
     pub code_number: Color,
+    /// The Router's cables (DJ, apps, voice, cue): the theme's yellow,
+    /// green, blue and magenta, each at least 3:1 on the ground.
+    pub signals: [Color; 4],
     pub font: String,
     pub font_size: f32,
 }
@@ -57,6 +60,7 @@ struct ColorsToml {
     cyan: Option<String>,
     green: Option<String>,
     orange: Option<String>,
+    magenta: Option<String>,
 }
 
 /// A theme's own `patch.toml`: every Patch colour role exactly, for a
@@ -127,6 +131,39 @@ fn luminance(c: Color) -> f32 {
         }
     };
     0.2126 * channel(c.red()) + 0.7152 * channel(c.green()) + 0.0722 * channel(c.blue())
+}
+
+/// WCAG contrast, 1 … 21.
+fn contrast(a: Color, b: Color) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// A theme colour as a signal's thin line on `ground`.
+fn signal_on(mut c: Color, ground: Color, light: bool) -> Color {
+    let away = if light { Color::from_rgb_u8(0, 0, 0) } else { Color::from_rgb_u8(255, 255, 255) };
+    // A thin line needs 3:1 to be seen.
+    for _ in 0..20 {
+        if contrast(c, ground) >= 3.0 {
+            break;
+        }
+        c = mix(c, away, 0.1);
+    }
+    // On paper a terminal's dark yellow reads as black: the same hue,
+    // brighter, while 4.5:1 lasts.
+    for _ in 0..40 {
+        let up = |v: u8| (v as f32 * 1.06).round() as u32;
+        let (r, g, b) = (up(c.red()), up(c.green()), up(c.blue()));
+        if !light || r.max(g).max(b) > 255 {
+            break;
+        }
+        let next = Color::from_rgb_u8(r as u8, g as u8, b as u8);
+        if contrast(next, ground) < 4.5 {
+            break;
+        }
+        c = next;
+    }
+    c
 }
 
 fn contrasting_ink(bg: Color) -> Color {
@@ -212,6 +249,16 @@ pub fn load_palette() -> Palette {
             .map(PathBuf::from)
             .or_else(theme_dir)
     };
+    palette_in(dir, forced_default)
+}
+
+/// The palette of one installed Omarchy theme (its directory holds
+/// `colors.toml`), whatever the desktop's theme is.
+pub fn load_palette_from(dir: &std::path::Path) -> Palette {
+    palette_in(Some(dir.to_path_buf()), false)
+}
+
+fn palette_in(dir: Option<PathBuf>, forced_default: bool) -> Palette {
     // Outside Omarchy there is no current theme: Patch Dark or Patch Light,
     // as the desktop is set (desktop.rs).
     let outside = !forced_default && dir.as_ref().is_none_or(|d| !d.join("colors.toml").is_file());
@@ -284,6 +331,11 @@ pub fn load_palette() -> Palette {
         let c = v.and_then(|s| parse_hex(s)).unwrap_or_else(|| parse_hex(d).unwrap());
         mix(c, fg, 0.18)
     };
+    // Measured on the ground the windows really have.
+    let ground = exact.bg.as_deref().and_then(parse_hex).unwrap_or(bg);
+    let signal = |v: Option<&String>, d: &str| {
+        signal_on(v.and_then(|s| parse_hex(s)).unwrap_or_else(|| parse_hex(d).unwrap()), ground, light)
+    };
     let derived = Palette {
         name,
         bg,
@@ -322,6 +374,12 @@ pub fn load_palette() -> Palette {
         code_control: code(colors.cyan.as_ref(), "#4fb3bd"),
         code_string: code(colors.green.as_ref(), "#7fb36f"),
         code_number: code(colors.orange.as_ref().or(colors.yellow.as_ref()), "#e07a45"),
+        signals: [
+            signal(colors.yellow.as_ref(), "#d9ad3c"),
+            signal(colors.green.as_ref(), "#5fb070"),
+            signal(colors.blue.as_ref(), "#7c8ae0"),
+            signal(colors.magenta.as_ref(), "#9d7cf0"),
+        ],
         // Outside Omarchy: JetBrains Mono itself (install.sh adds the
         // distribution's package; Omarchy's Nerd Font build isn't there).
         font: if forced_default || outside { None } else { omarchy_font() }
@@ -400,6 +458,25 @@ pub fn theme_stamp() -> Option<std::time::SystemTime> {
 #[cfg(test)]
 mod patch_theme_tests {
     use super::*;
+
+    /// Signal lines can be seen on any ground, and a light theme's dark
+    /// yellow is still a yellow there.
+    #[test]
+    fn signal_colours_can_be_seen() {
+        let hex = |s: &str| parse_hex(s).unwrap();
+        for (c, ground, light) in [
+            ("#4f3a00", "#e4e8e5", true),
+            ("#134220", "#e4e8e5", true),
+            ("#ffe08a", "#ffffff", true),
+            ("#202040", "#101010", false),
+            ("#e0b040", "#101010", false),
+        ] {
+            let s = signal_on(hex(c), hex(ground), light);
+            assert!(contrast(s, hex(ground)) >= 3.0, "{c} on {ground}");
+        }
+        let y = signal_on(hex("#4f3a00"), hex("#e4e8e5"), true);
+        assert!(y.red() > 0x70 && y.blue() < 0x20, "brighter, same hue: {y:?}");
+    }
 
     #[test]
     fn the_patch_themes_set_every_role_exactly() {

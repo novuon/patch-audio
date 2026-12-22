@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bump when the measurement changes: older grids are measured again (in
 /// the background; until then they are still used).
-pub const METHOD: u32 = 12;
+pub const METHOD: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GridQuality {
@@ -690,6 +690,28 @@ pub fn attack_phase(
     )
 }
 
+/// Where the kick is in `mono` against a beat of `period` with a beat at
+/// `phase` (seconds, ±half a beat), by its own sound, and how far it stands
+/// above the rest of the beat (0…1). Unlike [`attack_phase`] it looks over
+/// the whole beat: two tracks half a beat apart are heard here. Off the
+/// beat only a plain kick counts: in an excerpt with a thin kick an
+/// off-beat bass or conga wins by a little (punch 0.46-0.48, or under 3
+/// times the beat's own; tracks truly half a beat off had 0.59 and more,
+/// at 8 times and more: 2026-12-20). None with fewer than `min_beats`
+/// beats with a kick.
+pub fn kick_slot(
+    mono: &[f32],
+    rate: u32,
+    period: f64,
+    phase: f64,
+    min_beats: usize,
+) -> Option<(f64, f32)> {
+    Sweep::of(mono, rate)
+        .heard(phase.rem_euclid(period), period, min_beats)
+        .filter(|h| h.shift.abs() <= 0.060 || (h.times >= 4.0 && h.punch >= 0.52))
+        .map(|h| (h.shift, h.clear))
+}
+
 fn fold_attack(
     clicks: &Clicks,
     period: f64,
@@ -1045,7 +1067,197 @@ fn kick_grid(onsets: &[(f64, f64)], bpm: f64) -> Option<(f64, f64, f32)> {
 /// (use it on the full-rate audio). `bpm` is the tempo hint (the analysis'
 /// detection, which settles the octave).
 fn measure_at(mono: &[f32], rate: u32, bpm: f64, precise: bool) -> Option<GridQuality> {
-    measure_from(mono, rate, bpm, precise, None)
+    let q = measure_from(mono, rate, bpm, precise, None)?;
+    let sweep = Sweep::of(mono, rate);
+    let heard = sweep.heard(q.offset, 60.0 / q.bpm, 32);
+    if std::env::var_os("PATCH_GRID_DEBUG").is_some() {
+        eprintln!("kick sweep: {heard:?}");
+    }
+    let Some(h) = heard else {
+        return Some(q);
+    };
+    if !h.elsewhere() {
+        return Some(h.assure(q));
+    }
+    // The grid is on something else (an open hat over a rolling bass):
+    // measured again from where the kick is, kept when it landed there.
+    let at = (q.offset + h.shift).rem_euclid(60.0 / q.bpm);
+    let Some(again) = measure_from(mono, rate, q.bpm, precise, Some((at, h.clear))) else {
+        return Some(q);
+    };
+    match sweep.heard(again.offset, 60.0 / again.bpm, 32) {
+        Some(h) if !h.elsewhere() => Some(h.assure(again)),
+        _ => Some(q),
+    }
+}
+
+/// Where the kick's own sound is in the beat: a click, its punch (80 to
+/// 170 Hz) and then its body (under 70 Hz), in that order. An open hat on
+/// the off-beat has no punch, a bass note no body under it or no click.
+/// The onsets and [`kick_phase`] look at one low band, where a rolling bass
+/// rises between the kicks as sharply as the kick does: 18 of 100 peak-time
+/// techno tracks had their grid on the off-beat hat, some with full
+/// confidence, and every blend with them was half a beat out (the user,
+/// 2026-12-20: "all latest transitions were very bad").
+struct Sweep {
+    /// Click, punch and body energy, per step.
+    bands: [Vec<f32>; 3],
+    /// The step in seconds: whole samples, so about 4 ms (counted as
+    /// exactly 4 ms it slid a beat over a track at 22.05 kHz).
+    step_s: f64,
+}
+
+/// [`Sweep::heard`]: the kick against what the grid is on.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    /// From the grid to the kick's slot, seconds (±half a beat).
+    shift: f64,
+    /// How much more kick-like that slot is than the grid's own.
+    times: f64,
+    /// 0…1: how far it stands above any other slot.
+    clear: f32,
+    /// 0…1: how much the kick's punch rises there.
+    punch: f64,
+}
+
+impl Heard {
+    fn elsewhere(self) -> bool {
+        self.shift.abs() > 0.060 && self.times >= 2.0
+    }
+
+    /// The kick is heard on the grid: an unsure phase is sure now.
+    fn assure(self, mut q: GridQuality) -> GridQuality {
+        if self.shift.abs() <= 0.060 && self.clear > q.phase_confidence {
+            q.mixability *= (self.clear / 0.35).clamp(0.3, 1.0)
+                / (q.phase_confidence / 0.35).clamp(0.3, 1.0);
+            q.phase_confidence = self.clear;
+        }
+        q
+    }
+}
+
+impl Sweep {
+    fn of(mono: &[f32], rate: u32) -> Sweep {
+        let r = f64::from(rate);
+        let step = (0.004 * r).round().max(1.0) as usize;
+        // Band-pass biquads (constant peak), the energy over 4 ms.
+        let band = |hz: f64, q: f64| -> Vec<f32> {
+            let w = std::f64::consts::TAU * hz / r;
+            let alpha = w.sin() / (2.0 * q);
+            let (b, a1, a2, a0) = (alpha, -2.0 * w.cos(), 1.0 - alpha, 1.0 + alpha);
+            let mut s = [[0.0f64; 4]; 2];
+            mono.chunks(step)
+                .map(|c| {
+                    let mut e = 0.0;
+                    for &x in c {
+                        let mut v = f64::from(x);
+                        for z in &mut s {
+                            let y = (b * (v - z[1]) - a1 * z[2] - a2 * z[3]) / a0;
+                            *z = [v, z[0], y, z[2]];
+                            v = y;
+                        }
+                        e += v * v;
+                    }
+                    e as f32
+                })
+                .collect()
+        };
+        Sweep {
+            bands: [band(3500.0, 0.7), band(115.0, 1.2), band(50.0, 1.2)],
+            step_s: step as f64 / r,
+        }
+    }
+
+    fn heard(&self, offset: f64, period: f64, min_beats: usize) -> Option<Heard> {
+        const SLOTS: usize = 96;
+        let n = self.bands[0].len();
+        let beats = ((n as f64 * self.step_s - offset) / period).floor() as usize;
+        let at = |k: usize, b: usize| {
+            ((offset + (k as f64 + b as f64 / SLOTS as f64) * period) / self.step_s) as usize
+        };
+        // Only beats with a punch as loud as the track's usual one: no
+        // breakdowns, no risers.
+        let punch: Vec<f32> = (0..beats)
+            .map(|k| {
+                self.bands[1][at(k, 0).min(n)..at(k + 1, 0).min(n)].iter().copied().fold(0.0, f32::max)
+            })
+            .collect();
+        let mut sorted = punch.clone();
+        sorted.sort_by(f32::total_cmp);
+        let usual = *sorted.get(beats * 3 / 4)?;
+        let mut fold = [[0.0f64; SLOTS]; 3];
+        let mut used = 0;
+        for k in (0..beats).filter(|k| punch[*k] >= usual * 0.25 && usual > 0.0) {
+            for (band, f) in self.bands.iter().zip(&mut fold) {
+                let v: [f64; SLOTS] = std::array::from_fn(|b| {
+                    f64::from(band.get(at(k, b)).copied().unwrap_or(0.0))
+                });
+                let top = v.iter().copied().fold(0.0, f64::max);
+                if top > 0.0 {
+                    for (f, v) in f.iter_mut().zip(v) {
+                        *f += v / top;
+                    }
+                }
+            }
+            used += 1;
+        }
+        if used < min_beats.max(1) {
+            return None;
+        }
+        // Each band's rise at a slot: what it reaches shortly after, less
+        // what was there just before.
+        let slots = |ms: f64| (ms * 1e-3 / period * SLOTS as f64).round() as usize;
+        let rise = |f: &[f64; SLOTS], b: usize, from: f64, to: f64| {
+            let after = (slots(from)..=slots(to)).map(|d| f[(b + d) % SLOTS]).fold(0.0, f64::max);
+            let before = (slots(8.0)..=slots(24.0))
+                .map(|d| f[(b + SLOTS - d) % SLOTS])
+                .fold(f64::MAX, f64::min);
+            ((after - before) / used as f64).max(0.0)
+        };
+        let score: Vec<f64> = (0..SLOTS)
+            .map(|b| {
+                rise(&fold[1], b, 0.0, 60.0).powi(2)
+                    * (0.3 + rise(&fold[2], b, 10.0, 170.0))
+                    * (0.3 + rise(&fold[0], b, 0.0, 12.0).sqrt())
+            })
+            .collect();
+        if std::env::var_os("PATCH_GRID_DEBUG").is_some() {
+            for c in [0, SLOTS / 2] {
+                let r = slots(40.0);
+                let b = (0..=2 * r)
+                    .map(|d| (c + SLOTS + d - r) % SLOTS)
+                    .max_by(|a, b| score[*a].total_cmp(&score[*b]))
+                    .unwrap_or(c);
+                eprintln!(
+                    "kick sweep slot {b}: click {:.2} punch {:.2} body {:.2}",
+                    rise(&fold[0], b, 0.0, 12.0),
+                    rise(&fold[1], b, 0.0, 60.0),
+                    rise(&fold[2], b, 10.0, 170.0)
+                );
+            }
+        }
+        let near = |c: usize, ms: f64| {
+            let r = slots(ms);
+            (0..=2 * r).map(|d| score[(c + SLOTS + d - r) % SLOTS]).fold(0.0, f64::max)
+        };
+        let (best, top) = score
+            .iter()
+            .enumerate()
+            .fold((0, 0.0), |m, (i, v)| if *v > m.1 { (i, *v) } else { m });
+        if top <= 0.0 {
+            return None;
+        }
+        let away = (slots(60.0)..SLOTS - slots(60.0))
+            .map(|d| score[(best + d) % SLOTS])
+            .fold(0.0, f64::max);
+        let d = best as f64 / SLOTS as f64;
+        Some(Heard {
+            shift: if d > 0.5 { d - 1.0 } else { d } * period,
+            times: top / near(0, 40.0).max(top * 1e-3),
+            clear: (1.0 - away / top) as f32,
+            punch: rise(&fold[1], best, 0.0, 60.0),
+        })
+    }
 }
 
 /// [`measure_at`], the kicks looked for from `start` (seconds, and how

@@ -162,8 +162,8 @@ pub fn collect(i: &Inputs) -> Vec<Row> {
             out.push(row(
                 "presentation",
                 format!(
-                    "{} ns (+{lat:.1} ms, {})",
-                    ns + (lat as f64 * 1e6) as u64,
+                    "{} ns ({lat:+.1} ms, {})",
+                    ns.saturating_add_signed((lat as f64 * 1e6) as i64),
                     i.latency_level
                 ),
             ));

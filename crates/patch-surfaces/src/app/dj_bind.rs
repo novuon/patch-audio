@@ -117,8 +117,8 @@ impl AudioApp {
                     }),
             ),
             location: RefCell::default(),
-            all: RefCell::default(),
-            urls: RefCell::default(),
+            rows: RefCell::default(),
+            stale: Cell::default(),
             first: Cell::new(0),
             shown: Cell::new(40),
             model: Rc::default(),
@@ -198,6 +198,20 @@ impl AudioApp {
                 a.deck(&id).scrub(&phase, f64::from(seconds));
             }
         });
+        d.on_wave_strokes(crate::overview::strokes_of);
+        // The next frame draws the strips at their new size; a headless
+        // shot has no next frame.
+        let me = self.me.clone();
+        d.on_scope_sized(move || {
+            if me.upgrade().is_some_and(|a| a.frozen) {
+                let me = me.clone();
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(a) = me.upgrade() {
+                        a.render_scopes();
+                    }
+                });
+            }
+        });
         let me = self.me.clone();
         d.on_seek_to(move |id, f| {
             if let Some(a) = me.upgrade() {
@@ -222,12 +236,11 @@ impl AudioApp {
         d.on_move_lib(move |n| {
             if let Some(a) = me.upgrade() {
                 // The rows the window shows (no filtering of the library).
-                let len = v.urls.borrow().len() as i32;
-                let from = v.cursor.get();
+                let len = v.rows.borrow().len() as i32;
                 v.cursor
-                    .set((from as i32 + n).clamp(0, (len - 1).max(0)) as usize);
+                    .set((v.cursor.get() as i32 + n).clamp(0, (len - 1).max(0)) as usize);
                 *a.lib_selected.borrow_mut() = a.cursor_item(&v);
-                a.move_library_cursor(&v, from);
+                a.move_library_cursor(&v);
                 a.preview_follow(&v);
                 // The HUD follows the cursor at once, not at the next poll.
                 if let Some(w) = v.window.upgrade() {

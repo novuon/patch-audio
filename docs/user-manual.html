@@ -66,6 +66,7 @@ advanced controls.</p>
 <li><a href="#12-solve-common-problems">Solve common problems</a></li>
 <li><a href="#13-find-more-help">Find more help</a></li>
 <li><a href="#14-keyboard-reference">Keyboard reference</a></li>
+<li><a href="#15-let-an-ai-agent-control-patch">Let an AI agent control Patch</a></li>
 </ol>
 <h2 id="1-open-patch-and-choose-a-workspace">1. Open Patch and choose a workspace</h2>
 <h3 id="open-a-layout-from-the-menu-bar">Open a layout from the menu bar</h3>
@@ -176,6 +177,25 @@ routing controls, retaining the current hardware output path.</p>
 and destination; Mixer sets how much of that sound you hear. With Patch managing
 system audio, application sound continues through Patch even when a physical
 output is selected in the bar.</p>
+<p>The <strong>Graph</strong> reads from left to right: sources, channels, the mix and the
+outputs. A line's colour shows what it carries (DJ, apps, voice, main or cue),
+and the thin line in each block shows its level. Select a block to see its whole
+path, its connections and its volume at the bottom of the window.</p>
+<ul>
+<li><strong>Connect:</strong> drag from a block's connector to another block. Blocks that
+cannot take the sound fade while you drag. From the keyboard, select a block
+and press <strong>c</strong> for the list of places it can go.</li>
+<li><strong>Disconnect:</strong> click a connection and press <strong>Delete</strong>, or use the
+<strong>×</strong> on it. A connection marked <strong>fixed</strong> is part of Patch and
+stays.</li>
+<li><strong>Undo:</strong> press <strong>u</strong> to take back the last connection change.</li>
+<li><strong>Matrix</strong> (<strong>2</strong>) shows the same connections as a grid: click a cell to
+connect or disconnect.</li>
+<li><strong>MIDI</strong> (<strong>3</strong>) connects MIDI devices and programs to each other.</li>
+<li><strong>L / R</strong> (<strong>s</strong>) shows left and right separately.</li>
+<li><strong>+ Virtual device</strong> makes an extra output or input that other programs can
+choose, or removes one you made.</li>
+</ul>
 <h3 id="main-output-and-headphone-cue">Main output and headphone cue</h3>
 <p><strong>Main</strong> is the mix sent to your audience or speakers. <strong>Cue</strong> lets you check a
 track in headphones before bringing it into Main.</p>
@@ -488,6 +508,17 @@ send (mix-minus), so the people in the call never hear themselves.</p>
 <li>In the other browser, choose <strong>Patch AUX 1</strong> as the microphone.</li>
 </ol>
 <p>If Patch warns about a loop, use a different browser for the session that records AUX 1.</p>
+<h3 id="turn-the-music-down-while-you-talk">Turn the music down while you talk</h3>
+<p>Ducking turns everything except the microphones down while you speak, and back
+up about a second after. The faders do not move.</p>
+<ol>
+<li>Put on headphones and unmute the microphone in <strong>Mic</strong>.</li>
+<li>In a terminal, run <code>omarchy-patch duck on</code>. It listens to Mic 1;
+<code>omarchy-patch duck on mic-2 20</code> uses Mic 2 and turns the music 20 dB down.</li>
+<li>To stop, run <code>omarchy-patch duck off</code>.</li>
+</ol>
+<p>The microphone stays open while ducking is on. See <a href="mcp.md#ducking">Ducking</a>.</p>
+<h3 id="monitoring-and-voice-processing">Monitoring and voice processing</h3>
 <p>Speaker monitoring is a separate choice, <strong>Monitor in main mix</strong>. Leave it off
 unless you want to hear the microphone through Main. Turning down the speaker
 volume does not turn down Patch Input's capture mix.</p>
@@ -710,6 +741,10 @@ Ctrl+K.</p>
 <td>Sequencing</td>
 <td><a href="sequencer.md">Sequencer</a></td>
 </tr>
+<tr>
+<td>Control by an AI agent (Claude Code, Codex), ducking</td>
+<td><a href="mcp.md">MCP server</a></td>
+</tr>
 </tbody>
 </table>
 <p>Run <code>omarchy-patch help</code> for the command-line reference. For window shortcuts,
@@ -926,15 +961,39 @@ and D have no letter: open them from the controller or their Unit.</p>
 <tbody>
 <tr>
 <td>drag ▸</td>
-<td>patch</td>
+<td>connect</td>
+</tr>
+<tr>
+<td>c</td>
+<td>connect to…</td>
+</tr>
+<tr>
+<td>del</td>
+<td>disconnect</td>
+</tr>
+<tr>
+<td>u</td>
+<td>undo</td>
 </tr>
 <tr>
 <td>←↑↓→</td>
 <td>move</td>
 </tr>
 <tr>
+<td>space</td>
+<td>mute</td>
+</tr>
+<tr>
 <td>enter</td>
 <td>inspect</td>
+</tr>
+<tr>
+<td>1–3</td>
+<td>Graph · Matrix · MIDI</td>
+</tr>
+<tr>
+<td>s</td>
+<td>stereo · left and right</td>
 </tr>
 <tr>
 <td>r</td>
@@ -1681,4 +1740,23 @@ and D have no letter: open them from the controller or their Unit.</p>
 </tbody>
 </table>
 <!-- keys:end -->
+<h2 id="15-let-an-ai-agent-control-patch">15. Let an AI agent control Patch</h2>
+<p>An AI agent such as Claude Code or Codex can see what Patch is doing and
+control it: levels, sends, ducking, recording and the Auto Mix.</p>
+<ol>
+<li>Add Patch to your agent, once:
+<code>claude mcp add --scope user patch -- omarchy-patch mcp</code> for Claude Code, or
+<code>codex mcp add patch -- omarchy-patch mcp</code> for Codex.</li>
+<li>Start a new session of the agent, with Patch running.</li>
+<li>Ask: "What is Patch doing right now?" Then try: "Send Chromium to AUX 1,
+duck the music when I talk, and record it."</li>
+</ol>
+<p><strong>Patch asks you on your screen before an agent opens a microphone.</strong> While it
+is open, a notice with <strong>Close microphone</strong> stays on screen, and the microphone
+closes when the agent quits. An agent can't unmute a microphone, go live or
+delete anything.</p>
+<p>The Claude app on your phone can control Patch too, without the microphone. It
+needs some setup: see <a href="mcp.md#the-claude-app-on-your-phone">The Claude app on your phone</a>.</p>
+<p>See <a href="mcp.md">MCP server</a> for a test to follow step by step, everything an agent
+can do, and the safety rules.</p>
 </main></body></html>

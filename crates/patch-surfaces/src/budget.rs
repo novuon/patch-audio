@@ -87,6 +87,7 @@ pub fn benchmark() -> (f64, Tier) {
         bar: c(120, 120, 120),
         accent: c(230, 60, 90),
         clip: c(220, 80, 80),
+        lines: false,
     };
     let mut grid = patch_visual::grid::Grid::blank(160, 45);
     for (i, cell) in grid.cells.iter_mut().enumerate() {

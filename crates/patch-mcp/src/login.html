@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect Claude to Patch</title>
+<style>
+:root { color-scheme: light dark; --bg: #f6f6f4; --fg: #1a1c1b; --dim: #5d6361; --line: #c9cdca; --field: #fff; --accent: #bd0020; --button: #bd0020; --on: #fff }
+@media (prefers-color-scheme: dark) { :root { --bg: #0e1211; --fg: #e4e8e5; --dim: #98a09c; --line: #333b38; --field: #161b19; --accent: #ff5468; --button: #cf1c33 } }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100svh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--fg); font: 17px/1.5 system-ui, sans-serif }
+main { width: 100%; max-width: 380px }
+h1 { font-size: 24px; line-height: 1.25; margin: 0 0 12px }
+p { margin: 0 0 20px; color: var(--dim) }
+code { color: var(--fg); font: 15px/1.5 ui-monospace, monospace; overflow-wrap: anywhere }
+label { display: block; margin-bottom: 6px }
+input:not([type=hidden]), button { width: 100%; height: 52px; border-radius: 8px; font: inherit }
+input:not([type=hidden]) { padding: 0 14px; border: 1px solid var(--line); background: var(--field); color: var(--fg); font: 20px ui-monospace, monospace; letter-spacing: 2px; text-transform: uppercase }
+button { margin-top: 16px; border: 0; background: var(--button); color: var(--on); font-weight: 600; cursor: pointer }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+.wrong { color: var(--accent) }
+</style>
+<main>
+<h1>Connect Claude to Patch</h1>
+<p>On the computer that runs Patch, open a terminal and run<br><code>omarchy-patch mcp remote code</code></p>
+<!--wrong-->
+<form method="post" action="/authorize">
+<!--hidden-->
+<label for="code">Code</label>
+<input id="code" name="code" required autofocus autocomplete="one-time-code" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="16">
+<button>Connect</button>
+</form>
+<p style="margin-top:20px">Claude can then see what Patch is doing, and change levels, sends, recording and the Auto Mix. It cannot open a microphone.</p>
+</main>
+</html>

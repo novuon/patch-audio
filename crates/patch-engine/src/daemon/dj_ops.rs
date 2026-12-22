@@ -48,8 +48,10 @@ pub(super) fn op_report(s: &Shared, req: &Value) -> Result<Value, String> {
             crate::session::archive_set(&ses.set,(!ses.set.on).then(crate::session::now_s));
         }
         ai_log(&format!("reported by the DJ ({}): {}", report["why"].as_str().unwrap_or(""), file.display()));
-        let n = crate::session::learn_from_reports();
+        let reports = crate::session::transition_reports();
+        let n = patch_ai::mix::set_learned(&reports);
         ai_log(&format!("learned from {n} transition reports: the next picks weigh this one"));
+        report_feedback(s, &report, &reports);
         Ok(json!({"file": file.display().to_string()}))
 }
 
@@ -246,9 +248,17 @@ pub(super) fn op_command(s: &Shared, req: &Value) -> Result<Value, String> {
         let origin: patch_core::command::Origin = serde_json::from_value(req["origin"].clone())
             .unwrap_or(patch_core::command::Origin::Cli);
         let ctx = patch_core::command::Context {
+            current_gain_db: match &cmd {
+                patch_core::command::Command::SetGain { strip, .. } => Some(strip_gain_db(s, strip)?),
+                _ => None,
+            },
             crossfader: Some(s.session.lock().unwrap().mixer.ai_controls().xfader),
             ..Default::default()
         };
+        if origin == patch_core::command::Origin::Agent {
+            // Whose hand it was stays findable.
+            ai_log(&format!("agent: {}", cmd.to_json()));
+        }
         if origin==patch_core::command::Origin::Ai && matches!(cmd,patch_core::command::Command::StemRamp {..}) {return Err("AI stem automation requires an authorized transition plan".into());}
         let cmd = patch_core::command::validate(cmd, origin, &ctx).map_err(|e| e.0)?;
         if origin != patch_core::command::Origin::Ai && is_touch(&cmd) {
@@ -269,6 +279,8 @@ pub(super) fn op_command(s: &Shared, req: &Value) -> Result<Value, String> {
         }
         if origin == patch_core::command::Origin::Ai {
             ai_exec(s, cmd)?;
+        } else if origin == patch_core::command::Origin::Agent {
+            agent_hold::run(s, cmd)?;
         } else {
             exec(s, cmd)?;
         }

@@ -43,6 +43,8 @@ impl ControlLevel {
         match origin {
             Origin::User | Origin::Cli => ControlLevel::Execute,
             Origin::Ai => ControlLevel::Prepare,
+            // No transition plans from outside: an agent runs a set.
+            Origin::Agent => ControlLevel::Observe,
         }
     }
 }

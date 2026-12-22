@@ -72,6 +72,7 @@ component CodeArea inherits Rectangle {
     out property <int> cursor: input.cursor-position-byte-offset;
     background: Theme.bg-deeper.with-alpha(root.veil);
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.border;
     clip: true;
     forward-focus: input;
@@ -518,6 +519,7 @@ export component TidalSurface inherits Rectangle {
             max-width: root.play-w;
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border;
             PlayingPanel { fill: true; }
         }
@@ -527,6 +529,7 @@ export component TidalSurface inherits Rectangle {
             max-width: root.ref-w;
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border;
             ReferencePanel { padding-top: Theme.s2; padding-bottom: Theme.s2; cursor: code.cursor; }
         }
@@ -538,6 +541,7 @@ export component TidalSurface inherits Rectangle {
             max-width: root.narrow ? 100000px : root.side-w;
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border;
             VerticalLayout {
                 spacing: Theme.s2;

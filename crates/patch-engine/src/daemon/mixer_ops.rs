@@ -150,14 +150,30 @@ pub(super) fn op_fx(s: &Shared, req: &Value) -> Result<Value, String> {
 }
 
 pub(super) fn op_master(s: &Shared, req: &Value) -> Result<Value, String> {
-    let p = &*s.params;
-        if req.get("db").is_some() {
-            p.set_master(db_to_linear(number(req, "db")?.clamp(-120.0, 12.0)));
-        }
-        if let Some(m) = req["mute"].as_bool() {
-            p.master_mute.store(m, Ordering::Relaxed);
-        }
-        Ok(json!("ok"))
+    apply_master(&s.params, req)
+}
+
+fn apply_master(p: &crate::Params, req: &Value) -> Result<Value, String> {
+    if req.get("db").is_some() && number(req, "db")? != 0.0 {
+        return Err("Program mix is fixed at 0 dB. Use Main output for listening volume.".into());
+    }
+    if let Some(m) = req["mute"].as_bool() {
+        p.master_mute.store(m, Ordering::Relaxed);
+    }
+    Ok(json!("ok"))
+}
+
+#[test]
+fn program_mix_stays_at_unity_and_mute_is_independent() {
+    let p = crate::Params::new(&["bus"]);
+    for db in [-120.0, -26.0, -6.0, 6.0] {
+        assert!(apply_master(&p, &json!({"db": db, "mute": true})).is_err());
+        assert_eq!(p.master_gain(), 1.0);
+    }
+    apply_master(&p, &json!({"mute": true})).unwrap();
+    assert_eq!(p.master_gain(), 0.0);
+    apply_master(&p, &json!({"db": 0, "mute": false})).unwrap();
+    assert_eq!(p.master_gain(), 1.0);
 }
 
 /// A bus by name ("aux1", "aux2", "fx1", "fx2") or number.

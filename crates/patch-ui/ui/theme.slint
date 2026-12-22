@@ -11,15 +11,26 @@ import "fonts/SpaceGrotesk-Bold.ttf";
 export global Theme {
     // Surfaces
     in-out property <color> bg: #121212;
-    in-out property <color> bg-deep: #0d0d0d;
-    in-out property <color> bg-deeper: #090909;
+    // Wells and headers sit deeper in the ground; Blueprint draws them on
+    // the ground itself (one sheet, lines only).
+    in-out property <color> base-bg-deep: #0d0d0d;
+    in-out property <color> base-bg-deeper: #090909;
+    out property <color> bg-deep: blueprint ? bg : base-bg-deep;
+    out property <color> bg-deeper: blueprint ? bg : base-bg-deeper;
     // Controls (buttons, pads, knobs' wells): the Patch style's Graphite 800.
-    in-out property <color> raised: #181818;
-    in-out property <color> hover: #1e1e1e;
-    in-out property <color> selection: #262626;
+    // The theme's values come in as `base-*`; Blueprint redraws them as
+    // lines in the theme's ink (below), every other style uses them as is.
+    in-out property <color> base-raised: #181818;
+    in-out property <color> base-hover: #1e1e1e;
+    in-out property <color> base-selection: #262626;
+    out property <color> raised: blueprint ? bg : base-raised;
+    out property <color> hover: blueprint ? ink.mix(bg, 0.08) : base-hover;
+    out property <color> selection: blueprint ? ink.mix(bg, 0.16) : base-selection;
     // Lines
-    in-out property <color> border: #232323;
-    in-out property <color> border-strong: #333333;
+    in-out property <color> base-border: #232323;
+    in-out property <color> base-border-strong: #333333;
+    out property <color> border: blueprint ? ink.mix(bg, 0.45) : base-border;
+    out property <color> border-strong: blueprint ? ink : base-border-strong;
     // Text
     in-out property <color> text: #bebebe;
     in-out property <color> text-bright: #eaeaea;
@@ -41,20 +52,39 @@ export global Theme {
     in-out property <color> error: #d35f5f;
     // Meter levels and their warning zone (Patch style: Meter green and
     // Meter amber, functional only, inside meters). Clipping is the accent.
-    in-out property <color> level: #22c7a0;
-    in-out property <color> level-warn: #ffb020;
+    // Blueprint draws levels in the ink and their warning zone in the
+    // accent: one ink and one accent, as the drawing.
+    in-out property <color> base-level: #22c7a0;
+    in-out property <color> base-level-warn: #ffb020;
+    out property <color> level: blueprint ? ink : base-level;
+    out property <color> level-warn: blueprint ? accent : base-level-warn;
     // Code (the Tidal Unit's editor): the theme's terminal colours eased
     // toward the text. Words of the language, controls, strings, numbers.
     in-out property <color> code-word: #8b95d8;
     in-out property <color> code-control: #6bb7bd;
     in-out property <color> code-string: #8fb782;
     in-out property <color> code-number: #d58a5f;
+
+    // What a cable carries in the Router: the theme's own colours, each
+    // readable as a thin line on the ground. The main mix is the ink.
+    in-out property <color> signal-dj: #d9ad3c;
+    in-out property <color> signal-apps: #5fb070;
+    in-out property <color> signal-voice: #7c8ae0;
+    in-out property <color> signal-cue: #9d7cf0;
     // Panels (a unit's sections, a channel's strip): between the ground and
     // the controls, the Patch style's Graphite 900 on Ink.
-    out property <color> panel: bg.mix(raised, 0.5);
+    out property <color> panel: blueprint ? bg : bg.mix(base-raised, 0.5);
+    // Blueprint's ink: the theme's text, for every line, label and filled
+    // mark (a level, a waveform, the PLAY call to action).
+    out property <color> ink: text;
+    // Blueprint's faint drafting lines: grids, rails, quiet dividers.
+    out property <color> ink-faint: text.mix(bg, 0.22);
     // Corners: panels and controls (the window itself is Hyprland's 10 px).
-    out property <length> r-panel: patch-style ? 6px : 0px;
-    out property <length> r-control: patch-style ? 4px : 0px;
+    out property <length> r-panel: blueprint ? 10px : patch-style ? 6px : 0px;
+    out property <length> r-control: blueprint ? 6px : patch-style ? 4px : 0px;
+    // Blueprint's corner for every outlined box drawn in a Unit's own file
+    // (chips, keys, cells): 0 in the other styles, so they keep their look.
+    out property <length> r-bp: blueprint ? 5px : 0px;
 
     // Typography
     in-out property <string> font: "JetBrainsMono Nerd Font";
@@ -79,6 +109,11 @@ export global Theme {
     // Pro gear: the club-gear layouts (with the Patch look). Units choose
     // their layout from this, their look from `patch-style`.
     in-out property <bool> pro: false;
+    // Blueprint: the Patch layouts drawn as a technical drawing, in the
+    // theme's colours. One ink (the theme's text) for lines and type, no
+    // filled cards or controls, round pills, the accent outlining what is
+    // chosen. `patch-style` is on with it (docs/patch-style.md, Blueprint).
+    in-out property <bool> blueprint: false;
     in-out property <length> fs: 13px;
     out property <length> fs-small: Math.round(fs * 0.82 / 1px) * 1px;
     out property <length> fs-tiny: Math.round(fs * 0.72 / 1px) * 1px;

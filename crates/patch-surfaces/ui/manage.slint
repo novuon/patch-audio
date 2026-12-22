@@ -176,6 +176,7 @@ component TrackRow inherits Rectangle {
                 width: 14px;
                 height: 14px;
                 border-width: 1px;
+                border-radius: Theme.r-bp;
                 border-color: root.r.checked ? Theme.accent : Theme.border-strong;
                 background: root.r.checked ? Theme.accent : transparent;
                 if root.r.checked: Text { text: "✓"; color: Theme.accent-ink; font-size: Theme.fs-tiny; horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height; }
@@ -240,6 +241,7 @@ export component ManageSurface inherits Rectangle {
         Rectangle {
             background: Theme.raised;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border-strong;
             VerticalLayout {
                 padding: Theme.s3;

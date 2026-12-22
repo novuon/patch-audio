@@ -45,6 +45,7 @@ component OutputPicker inherits Rectangle {
     height: Theme.row-h - 4px;
     background: ta.has-hover ? Theme.hover : Theme.raised;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: ta.has-hover ? Theme.text-faint : Theme.border-strong;
     HorizontalLayout {
         padding-left: Theme.s2;
@@ -78,6 +79,7 @@ component OutputPicker inherits Rectangle {
         Rectangle {
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border-strong;
             FocusScope {
                 init => { self.focus(); }
@@ -367,6 +369,7 @@ component SendRow inherits Rectangle {
         width: 20px;
         height: 14px;
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: root.send-active ? Theme.text-faint : Theme.border;
         background: root.send-active && root.pre ? Theme.hover : transparent;
         Text {
@@ -710,6 +713,7 @@ component BusOutput inherits Rectangle {
     in property <BusItem> b;
     background: ta.has-hover && root.b.routable ? Theme.hover : transparent;
     border-width: root.b.routable ? 1px : 0px;
+    border-radius: Theme.r-bp;
     border-color: ta.has-hover ? Theme.text-faint : Theme.border;
     Label { x: 4px; width: parent.width - 8px; height: parent.height; text: root.b.output; tone: "faint"; small: true; overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
     ta := TouchArea {
@@ -725,6 +729,7 @@ component BusOutput inherits Rectangle {
         Rectangle {
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border-strong;
             VerticalLayout {
                 padding-top: Theme.s2;
@@ -1137,6 +1142,7 @@ component CardCell inherits Rectangle {
         border-bottom-left-radius: parent.border-bottom-left-radius;
         border-bottom-right-radius: parent.border-bottom-right-radius;
         border-width: 2px;
+        border-radius: Theme.r-bp;
         border-color: Theme.accent;
         // Hide the edges between bands.
         if !root.top: Rectangle { x: 2px; y: 0px; width: parent.width - 4px; height: 2px; background: Theme.panel; }
@@ -1533,12 +1539,12 @@ export component MixerSurface inherits Rectangle {
         key-pressed(e) => {
             if (e.text == Key.LeftArrow || e.text == "h") {
                 root.bus-focus = "";
-                AudioState.select(AudioState.strips[Math.max(AudioState.sel-strip - 1, 0)].id);
+                AudioState.step-strip(-1);
                 return accept;
             }
             if (e.text == Key.RightArrow || e.text == "l") {
                 root.bus-focus = "";
-                AudioState.select(AudioState.strips[Math.min(AudioState.sel-strip + 1, AudioState.strips.length - 1)].id);
+                AudioState.step-strip(1);
                 return accept;
             }
             if (e.text == Key.UpArrow || e.text == "k" || e.text == "+") { AudioState.nudge-gain(root.sel, e.modifiers.shift ? 0.1 : 1.0); return accept; }

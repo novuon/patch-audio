@@ -465,6 +465,22 @@ impl Config {
         out
     }
 
+    fn audio_filter(&self, with_video: bool) -> String {
+        let limiter = "alimiter=limit=0.97:level=0";
+        // The frame clock prevents drift, but STREAM captures the desktop
+        // after UI rendering and composition. Loopback measurements against
+        // Patch bus audio at 60 Hz put beat changes 20–25 ms late, including
+        // limiter lookahead. Delay only the encoded copy, never the clock.
+        if with_video
+            && matches!(self.picture(), Some(Picture::Output(name)) if name == crate::stream_screen::STREAM_OUTPUT)
+            && matches!(&self.source, Source::Device(name) if name.starts_with("patch."))
+        {
+            format!("{limiter},adelay=22:all=1")
+        } else {
+            limiter.into()
+        }
+    }
+
     /// ffmpeg's arguments; `relayed`: the coded stream goes to stdout for
     /// the relay, and nothing about the destination is on the command line.
     fn ffmpeg_args(&self, video: Option<VideoEncoder>, relayed: bool) -> Vec<String> {
@@ -517,7 +533,7 @@ impl Config {
             // `level=0`: alimiter's auto level would scale its output back
             // up to full scale (and lift everything by 1/limit).
             "-af".into(),
-            "alimiter=limit=0.97:level=0".into(),
+            self.audio_filter(video.is_some()),
             "-c:a".into(),
             self.encoder().into(),
             "-b:a".into(),
@@ -1595,6 +1611,32 @@ mod tests {
             password: String::new(),
             picture: Some(Picture::Performer),
             ..icecast_config()
+        }
+    }
+
+    #[test]
+    fn only_stream_video_with_patch_bus_audio_gets_render_compensation() {
+        let mut c = rtmp_config("rtmp://live.example/app", "key");
+        c.source = Source::Device("patch.aux1".into());
+        c.picture = Some(Picture::Output("STREAM".into()));
+        let filter = |c: &Config, enc| {
+            let args = c.encoder_args(enc);
+            args[args.iter().position(|a| a == "-af").unwrap() + 1].clone()
+        };
+        let plain = "alimiter=limit=0.97:level=0";
+        for kind in [Kind::Rtmp, Kind::Srt] {
+            c.kind = kind;
+            for enc in [VideoEncoder::Nvenc, VideoEncoder::X264] {
+                assert_eq!(filter(&c, Some(enc)), format!("{plain},adelay=22:all=1"));
+            }
+            assert_eq!(filter(&c, None), plain);
+        }
+        c.source = Source::Device("external".into());
+        assert_eq!(filter(&c, Some(VideoEncoder::Nvenc)), plain);
+        c.source = Source::Device("patch.aux1".into());
+        for picture in [None, Some(Picture::Visualiser), Some(Picture::Output("DP-1".into()))] {
+            c.picture = picture;
+            assert_eq!(filter(&c, Some(VideoEncoder::Nvenc)), plain);
         }
     }
 

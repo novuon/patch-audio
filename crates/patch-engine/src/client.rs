@@ -2,7 +2,7 @@
 //!
 //! Requests are JSON lines, replies `{"ok": …}` or `{"err": "…"}`:
 //! `status`, `meters {since}`, `gain {channel, db}`, `mute {channel, muted}`,
-//! `pan {channel, pan}`, `master {db}`, `output {sink|null}`,
+//! `pan {channel, pan}`, `master {mute}`, `output {sink|null}`,
 //! `reset_loudness`, `quit`.
 //!
 //! A reply is one line, at most 1 MB. The read has a single deadline for
@@ -152,8 +152,13 @@ fn reply_limit(req: &Value, normal: Duration) -> Duration {
                 | "mic"
         )
     );
+    // An agent's command goes by name, which waits for the keeper too.
     let session = req["op"] == "command"
-        && matches!(req["command"]["op"].as_str(), Some("dj.set" | "dj.session"));
+        && (req["origin"] == "agent"
+            || matches!(
+                req["command"]["op"].as_str(),
+                Some("dj.set" | "dj.session" | "mixer.send" | "mixer.duck" | "mic.monitor")
+            ));
     if keeper || session { SLOW_REPLY } else { normal }
 }
 
@@ -351,6 +356,10 @@ pub fn upgrade(exe: &Path, force: bool, log: &mut dyn FnMut(&str)) -> Result<(),
         std::thread::sleep(Duration::from_millis(300));
         back(why)
     };
+    // Carry explicit mute, never the old hidden gain.
+    if old["master_mute"] == true && put(&json!({"op":"master","mute":true})).is_none() {
+        return Err(abandon("the new engine did not take the program mute"));
+    }
     // Mixer state.
     for c in old["channels"].as_array().into_iter().flatten() {
         let ch = c["name"].clone();
@@ -390,6 +399,11 @@ pub fn upgrade(exe: &Path, force: bool, log: &mut dyn FnMut(&str)) -> Result<(),
         let mut fx = buses["aux_fx"].clone();
         fx["op"] = json!("aux_fx");
         put(&fx);
+    }
+    if old["duck"]["on"] == true && old["duck"]["agent"] != true {
+        let mut duck = old["duck"].clone();
+        duck["op"] = json!("duck");
+        put(&duck);
     }
     log("mixer state copied");
     if old["output_chosen"].is_string() {
@@ -553,8 +567,7 @@ pub fn upgrade(exe: &Path, force: bool, log: &mut dyn FnMut(&str)) -> Result<(),
     }
     log("crossfading");
     // The crossfade: same input on the same clock, so the sum is constant.
-    let master = old["master_db"].as_f64().unwrap_or(0.0);
-    if put(&json!({"op": "fade", "db": master, "ms": FADE_MS})).is_none() {
+    if put(&json!({"op": "fade", "db": 0.0, "ms": FADE_MS})).is_none() {
         return Err(abandon("the new engine did not take the crossfade"));
     }
     let _ = retiring_call(&json!({"op": "fade", "db": -120.0, "ms": FADE_MS}));

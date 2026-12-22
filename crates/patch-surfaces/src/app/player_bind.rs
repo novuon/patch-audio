@@ -494,14 +494,17 @@ impl AudioApp {
             !self.carts.board.borrow().banks.iter().flat_map(|b| &b.pads).any(Pad::assigned)
         });
         let me = self.me.clone();
-        p.on_wave(move |width, height, _rev| {
+        // The last argument: the revision, doubled, plus one in Blueprint
+        // (line-drawn), so a style change draws it again.
+        p.on_wave(move |width, height, rev| {
             let Some(a) = me.upgrade() else { return slint::Image::default() };
             let (width, height) = (width.max(1) as u32, height.max(1) as u32);
+            let lines = rev & 1 == 1;
             let picture = if a.frozen {
-                wave::mask(&wave::demo(), width, height)
+                wave::mask(&wave::demo(), width, height, lines)
             } else {
                 match a.desk.wave.borrow().as_ref() {
-                    Some(reading) => wave::mask(&reading.wave.lock().unwrap(), width, height),
+                    Some(reading) => wave::mask(&reading.wave.lock().unwrap(), width, height, lines),
                     None => return slint::Image::default(),
                 }
             };

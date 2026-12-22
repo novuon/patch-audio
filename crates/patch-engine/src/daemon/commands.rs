@@ -699,12 +699,14 @@ pub(super) fn exec(s: &Shared, cmd: patch_core::command::Command) -> Result<(), 
         // says so. Before this, a fader bound to `mixer.set_gain` did nothing at
         // all from hardware.
         C::SetGain { strip, db } => {
-            if strip.eq_ignore_ascii_case("master") {
-                run(json!({"op": "master", "db": db}))
-            } else {
-                run(json!({"op": "gain", "channel": strip, "db": db}))
-            }
+            set_strip_gain(s, &strip, db)
         }
+        C::SetMute { strip, muted } => set_strip_mute(s, &strip, muted),
+        C::Send { strip, bus, db, pre } => set_strip_send(s, &strip, &bus, db, pre),
+        C::Duck { on, mic, depth_db, threshold_db } => run(json!({
+            "op": "duck", "on": on, "mic": mic, "depth_db": depth_db, "threshold_db": threshold_db,
+        })),
+        C::MicMonitor { mic, on } => run(json!({"op": "mic_monitor", "channel": mic, "on": on})),
         C::Route { .. } => Err(surface_only(
             "mixer.route",
             "routing a playback stream through Patch is the host's routing graph, \
@@ -765,11 +767,6 @@ pub(super) fn exec(s: &Shared, cmd: patch_core::command::Command) -> Result<(), 
             "record.start",
             "the recorder is its own process with its own socket, and the surface \
              starts it",
-        )),
-        C::SetMute { .. } => Err(surface_only(
-            "mixer.set_mute",
-            "the command names a mixer strip, and resolving a strip name to an \
-             engine channel is the host's strip graph",
         )),
     }
 }

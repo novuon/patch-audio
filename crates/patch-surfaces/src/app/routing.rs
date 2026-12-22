@@ -1,38 +1,7 @@
-//! Routing on the graph: connecting, dropping onto the grid, through-Patch toggles,
-//! direct cable disconnects, drag-time refresh deferral, MIDI patchbay, and virtual devices.
+//! Changing the routing: connecting and disconnecting, through-Patch toggles,
+//! drag-time refresh deferral, the MIDI patchbay and virtual devices.
 
 use super::*;
-
-pub(super) const MIDI_BOX_W: f32 = 256.0;
-pub(super) const MIDI_PORT_TOP: f32 = 28.0;
-pub(super) const MIDI_PORT_STEP: f32 = 22.0;
-
-/// Find the MIDI input port whose left-edge connector (or input row) sits under `(x, y)`.
-fn midi_input_at(nodes: &[GMidiNode], x: f32, y: f32) -> Option<(String, GMidiPort)> {
-    for n in nodes {
-        if x < n.x - 16.0 || x > n.x + MIDI_BOX_W * 0.55 {
-            continue;
-        }
-        for p in n.inputs.iter() {
-            let py = n.y + MIDI_PORT_TOP + p.row as f32 * MIDI_PORT_STEP + 10.0;
-            if (y - py).abs() <= 12.0 {
-                return Some((n.label.to_string(), p));
-            }
-        }
-    }
-    None
-}
-
-fn midi_output_label(nodes: &[GMidiNode], out_port: i32) -> Option<String> {
-    for n in nodes {
-        for p in n.outputs.iter() {
-            if p.id == out_port {
-                return Some(format!("{} · {}", n.label, p.label));
-            }
-        }
-    }
-    None
-}
 
 impl AudioApp {
     /// Pick up changes made outside Patch (new streams, volume keys, devices).
@@ -72,39 +41,6 @@ impl AudioApp {
         }
     }
 
-    pub(super) fn drag_hover(&self, from: &str, col: i32, row: i32) {
-        let from_name = self
-            .nodes
-            .iter()
-            .find(|n| n.id == from)
-            .map(|n| n.name.to_string())
-            .unwrap_or_else(|| from.to_string());
-        let target = (col >= 0 && row >= 0)
-            .then(|| self.nodes.iter().find(|n| n.col == col && n.row == row))
-            .flatten();
-        let (hint, valid) = match target {
-            Some(t) if t.id == from => (format!("{from_name} · drag to another node"), false),
-            Some(t) => {
-                let targets = self.provider.borrow().targets(from);
-                if let Some((_, label, current)) = targets.iter().find(|(id, _, _)| *id == t.id.as_str()) {
-                    if *current {
-                        (format!("{from_name} → {label} (already connected)"), true)
-                    } else {
-                        (format!("{from_name} → {label}"), true)
-                    }
-                } else {
-                    (format!("Can't patch {from_name} → {}", t.name), false)
-                }
-            }
-            None => (format!("Drop {from_name} on a destination to patch"), true),
-        };
-        let hint: SharedString = hint.into();
-        self.broadcast(|s| {
-            s.set_graph_drag_hint(hint.clone());
-            s.set_graph_drag_valid(valid);
-        });
-    }
-
     /// Keep the selection on something that exists.
     pub(super) fn fix_selection(&self) {
         let nodes = self.provider_nodes();
@@ -141,7 +77,8 @@ impl AudioApp {
         self.after_routing();
     }
 
-    pub(super) fn connect(&self, from: &str, to: &str) {
+    /// Whether it connected; the notice says what happened either way.
+    pub(super) fn connect(&self, from: &str, to: &str) -> bool {
         let to_name = self
             .provider
             .borrow()
@@ -169,87 +106,58 @@ impl AudioApp {
             to_name
         };
         let r = self.provider.borrow_mut().connect(from, to);
+        let done = r.is_ok();
         *self.toast.borrow_mut() = match r {
             Ok(()) if main_out => format!("Main output → {to_name}."),
             Ok(()) => format!("Patched to {to_name}."),
             Err(e) => format!("Can't patch there: {e}"),
         };
         self.after_routing();
+        done
     }
 
-    pub(super) fn disconnect_edge(&self, from: &str, to: &str) {
+    pub(super) fn disconnect_edge(&self, from: &str, to: &str) -> bool {
         let r = self.provider.borrow_mut().disconnect(from, to);
+        let done = r.is_ok();
         *self.toast.borrow_mut() = match r {
             Ok(()) => "Connection removed.".into(),
             Err(e) => format!("Can't disconnect: {e}"),
         };
         self.after_routing();
+        done
     }
 
-    /// A cable was dropped in the Graph at (column, row).
-    pub(super) fn drop_at(&self, from: &str, col: i32, row: i32) {
-        let target = self
-            .nodes
-            .iter()
-            .find(|n| n.col == col && n.row == row)
-            .map(|n| n.id.to_string());
-        match target {
-            Some(t) if t != from => self.connect(from, &t),
-            _ => {
-                *self.toast.borrow_mut() = "Drop the cable on a destination to patch.".into();
-                self.push_toast();
-            }
-        }
-    }
-
-    pub(super) fn midi_hover(&self, out_port: i32, x: f32, y: f32) {
-        let nodes: Vec<GMidiNode> = self.midi_nodes.iter().collect();
-        let src = midi_output_label(&nodes, out_port).unwrap_or_else(|| format!("#{out_port}"));
-        let (hint, valid) = match midi_input_at(&nodes, x, y) {
-            Some((node_label, port)) => (format!("{src} → {node_label} · {}", port.label), true),
-            None => (format!("Drop {src} on a MIDI input port"), true),
-        };
-        let hint: SharedString = hint.into();
-        self.broadcast(|s| {
-            s.set_graph_drag_hint(hint.clone());
-            s.set_graph_drag_valid(valid);
-        });
-    }
-
-    pub(super) fn midi_drop(&self, out_port: i32, x: f32, y: f32) {
-        let nodes: Vec<GMidiNode> = self.midi_nodes.iter().collect();
-        if let Some((_, port)) = midi_input_at(&nodes, x, y) {
-            self.connect_midi(out_port, port.id);
-        }
-    }
-
-    pub(super) fn connect_midi(&self, out_port: i32, in_port: i32) {
+    pub(super) fn connect_midi(&self, out_port: i32, in_port: i32) -> bool {
         if out_port <= 0 || in_port <= 0 {
-            return;
+            return false;
         }
         let r = self
             .provider
             .borrow_mut()
             .connect_midi(out_port as u64, in_port as u64);
+        let done = r.is_ok();
         *self.toast.borrow_mut() = match r {
             Ok(()) => "MIDI ports linked.".into(),
             Err(e) => format!("MIDI link failed: {e}"),
         };
-        self.rebuild_midi_and_virtuals();
+        self.rebuild_graph();
         self.push_toast();
+        done
     }
 
-    pub(super) fn disconnect_midi(&self, link_id: i32) {
+    pub(super) fn disconnect_midi(&self, link_id: i32) -> bool {
         if link_id <= 0 {
-            return;
+            return false;
         }
         let r = self.provider.borrow_mut().disconnect_midi(link_id as u64);
+        let done = r.is_ok();
         *self.toast.borrow_mut() = match r {
             Ok(()) => "MIDI link removed.".into(),
             Err(e) => format!("MIDI unlink failed: {e}"),
         };
-        self.rebuild_midi_and_virtuals();
+        self.rebuild_graph();
         self.push_toast();
+        done
     }
 
     pub(super) fn refresh_graph_now(&self) {
@@ -307,5 +215,6 @@ impl AudioApp {
     pub(super) fn push_toast(&self) {
         let t: SharedString = self.toast.borrow().as_str().into();
         self.broadcast(|s| s.set_toast(t.clone()));
+        self.router_notice(&t);
     }
 }

@@ -121,9 +121,13 @@ fn level_rows(p: &dyn AudioProvider, id: &str, label: &str) -> Vec<InspRow> {
         } else {
             (db_text(s.gain_db), gain_to_pos(s.gain_db))
         };
-        let mut g = row("gain", if volume { "Volume" } else { "Gain" }, text);
-        g.amount = amount;
-        rows.push(g);
+        if id == "master" && !s.master {
+            rows.push(kv("Gain", text));
+        } else {
+            let mut g = row("gain", if volume { "Volume" } else { "Gain" }, text);
+            g.amount = amount;
+            rows.push(g);
+        }
         let mut m = row("toggle", "Muted", "");
         m.active = s.mute;
         rows.push(m);

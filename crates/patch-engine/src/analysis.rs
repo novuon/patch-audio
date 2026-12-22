@@ -57,6 +57,9 @@ pub struct Analysis {
     /// Milliseconds (since `epoch`) until which the Analyzer is wanted.
     analyzer_until: std::sync::atomic::AtomicU64,
     analyzer_reset: std::sync::atomic::AtomicBool,
+    /// Milliseconds (since `epoch`) until which a screen wants the decks'
+    /// levels ahead of the sound (`crate::ahead`).
+    ahead_until: std::sync::atomic::AtomicU64,
     epoch: std::time::Instant,
 }
 
@@ -86,6 +89,16 @@ impl Analysis {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.analyzer.lock().unwrap().clone()
+    }
+
+    /// Read the decks' levels ahead for the next 3 s (a screen asks again
+    /// with every status, once a second).
+    pub fn want_ahead(&self) {
+        self.ahead_until.store(self.now_ms() + 3000, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn ahead_wanted(&self) -> bool {
+        self.now_ms() < self.ahead_until.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn analyzer_wanted(&self) -> bool {
@@ -124,6 +137,7 @@ pub fn spawn(params: Arc<Params>) -> Arc<Analysis> {
         analyzer: Mutex::default(),
         analyzer_until: 0.into(),
         analyzer_reset: false.into(),
+        ahead_until: 0.into(),
         epoch: std::time::Instant::now(),
     });
     let out = a.clone();
@@ -371,6 +385,7 @@ mod tests {
             analyzer: Mutex::default(),
             analyzer_until: 0.into(),
             analyzer_reset: false.into(),
+            ahead_until: 0.into(),
             epoch: std::time::Instant::now(),
         };
         assert!(!a.analyzer_wanted());

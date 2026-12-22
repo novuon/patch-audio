@@ -105,6 +105,8 @@ pub const STEM_LED: &str = "stem-led intro";
 pub const PHASE_UNSURE: &str = "where the kick sits in the beat is unsure in one track";
 
 /// The next transition: not in this build.
+pub use plan as feedback_plan;
+
 pub fn plan(_ctx: &Context, _next: &TrackInfo) -> Option<Mix> {
     None
 }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 type Ready = HashMap<String, (patch_library::Readiness, Option<String>)>;
 
 pub struct Rows {
-    pub items: Vec<LibraryItem>,
+    pub items: Vec<Arc<LibraryItem>>,
     /// Lowercased title, artist line, and path, for the search box.
     pub keys: Vec<(String, String, String)>,
 }
@@ -110,6 +110,8 @@ impl Loader {
                             if force || changed || (details && minute != history_minute) {
                                 history_minute = minute;
                                 if let Ok(items) = crate::dj::library_result() {
+                                    let items: Vec<Arc<LibraryItem>> =
+                                        items.into_iter().map(Arc::new).collect();
                                     paths = items
                                         .iter()
                                         .filter(|i| !i.url.contains("://"))

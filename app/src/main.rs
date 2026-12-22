@@ -63,6 +63,12 @@ route and mix
   omarchy-patch route|bypass <app>     play an app through the Patch bus, or straight out again
   omarchy-patch send <from> <to>       patch a stream, bus or master to an output
   omarchy-patch gain <strip> <dB> | mute|unmute <strip> | restore
+  omarchy-patch aux <strip> <aux1|aux2|fx1|fx2> <dB>|off        a strip's send to a bus
+  omarchy-patch duck on [<mic-N>] [<dB>] | duck off   the music goes down while you talk
+  omarchy-patch mcp                    the MCP server for AI agents (docs/mcp.md; the agent starts it)
+  omarchy-patch mcp remote on <https://name> | off | code | forget
+                                       Patch in the Claude app, behind your own HTTPS tunnel: on (a service) ·
+                                       off · a login code · log it out (docs/mcp.md)
   omarchy-patch record start [bus|output|<app>] [f32|s24] | record stop | pause | resume | status
   omarchy-patch mic profiles | profile <mic-N> <name> | save <mic-N> <name> | restore <mic-N>
   omarchy-patch mic calibrate <take> | compare <take> <profile.json> <processed.wav>
@@ -622,6 +628,39 @@ fn main() -> anyhow::Result<()> {
         ["plugins", words @ ..] => return plugins_cli::run(words),
         ["shots", rest @ ..] => return media_cli::shots(rest),
         ["record-daemon", source, fmt, rate, path, label] => return media_cli::record_daemon(source, fmt, rate, path, label),
+        // For AI agents: they start it and talk to it over stdin and stdout.
+        ["mcp"] => {
+            patch_mcp::serve()?;
+            return Ok(());
+        }
+        // For the Claude app: behind the user's own HTTPS tunnel.
+        ["mcp", "remote", "code"] => {
+            println!("{}", patch_mcp::remote::code().map_err(anyhow::Error::msg)?);
+            println!("Type it on the page Claude opens, within 10 minutes. It works once.");
+            return Ok(());
+        }
+        ["mcp", "remote", "forget"] => {
+            patch_mcp::remote::forget().map_err(anyhow::Error::msg)?;
+            println!("The Claude app is logged out of Patch.");
+            return Ok(());
+        }
+        ["mcp", "remote", "on", url] => {
+            let address = patch_mcp::remote::on(url).map_err(anyhow::Error::msg)?;
+            println!("Patch answers the Claude app, now and after every login. In Claude, add a custom connector with:\n\n  {address}\n");
+            println!("Your tunnel leads to 127.0.0.1:{}. For the login: omarchy-patch mcp remote code", patch_mcp::remote::PORT);
+            return Ok(());
+        }
+        ["mcp", "remote", "off"] => {
+            patch_mcp::remote::off().map_err(anyhow::Error::msg)?;
+            println!("Off, and the Claude app is logged out. Stop your tunnel too.");
+            return Ok(());
+        }
+        ["mcp", "remote", url] => {
+            return patch_mcp::remote::serve(url, patch_mcp::remote::PORT).map_err(anyhow::Error::msg);
+        }
+        ["mcp", "remote", url, "--port", port] => {
+            return patch_mcp::remote::serve(url, port.parse()?).map_err(anyhow::Error::msg);
+        }
         ["record", "stop"] => {
             match patch_record::daemon::stop_and_wait() {
                 Ok(_) => println!("stopped"),

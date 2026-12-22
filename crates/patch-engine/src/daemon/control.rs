@@ -98,6 +98,12 @@ pub(super) fn control(listener: UnixListener, s: Arc<Shared>) {
                         let _ = crate::capture::stream(&s.params, stream);
                         return;
                     }
+                    Ok(req) if req["op"] == "agent_hold" => {
+                        if !s.retired.load(Ordering::Acquire) {
+                            agent_hold::serve(&s, &req, &mut stream);
+                        }
+                        return;
+                    }
                     Ok(req) if req["op"] == "requests" => json!({ "ok": requests_json() }),
                     // A retired engine serves only its handover: any other
                     // request closes the connection, so the client connects

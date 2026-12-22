@@ -601,8 +601,10 @@ struct Slot {
     allpasses: [Vec<Allpass>; 2],
     /// Every comb and all-pass has lapped since the reset.
     room_warm: bool,
-    // Flanger.
+    // Flanger: its delay line, and per side the bass it leaves alone.
     flange: Line,
+    flange_lp: [f32; 2],
+    flange_lp_c: f32,
     // Crush: held sample and sample-and-hold phase.
     held: [f32; 2],
     hold_phase: f32,
@@ -665,6 +667,8 @@ impl Slot {
             allpasses: [al, ar],
             room_warm: false,
             flange: Line::new(FLANGE_MAX),
+            flange_lp: [0.0; 2],
+            flange_lp_c: 0.0,
             held: [0.0; 2],
             hold_phase: 1.0,
             gate: 1.0,
@@ -701,6 +705,7 @@ impl Slot {
         let pole = |hz: f32| (-2.0 * std::f32::consts::PI * hz / rate as f32).exp();
         self.echo_lp_c = pole(5000.0);
         self.echo_hp_c = pole(180.0);
+        self.flange_lp_c = pole(200.0);
         self.slew_2ms = 1.0 - (-1.0 / (0.002 * rate as f32)).exp();
     }
 
@@ -708,6 +713,7 @@ impl Slot {
     fn reset(&mut self) {
         self.line.reset();
         self.flange.reset();
+        self.flange_lp = [0.0; 2];
         for s in 0..2 {
             for c in &mut self.combs[s] {
                 c.fresh = 0;
@@ -929,6 +935,12 @@ impl Slot {
         let rate = self.rate as f32;
         let (min, span) = (0.0008 * rate, (0.0006 + 0.0056 * d) * rate);
         let fb = 0.4 + 0.45 * d;
+        // The comb alone takes 5 dB or more off the music (its notches, and
+        // up to 8 dB off the kick when the delay is long): a blend sank for
+        // as long as the flanger ran. Its average power is made up, and the
+        // bass stays out of it.
+        let makeup = (0.25 + 0.25 * (1.0 - fb) / (1.0 + fb)).sqrt().recip();
+        let lp = self.flange_lp_c;
         for i in 0..l.len() {
             let w = w0 + dw * i as f32;
             let ph = ph0 + inc * i as f64;
@@ -939,10 +951,13 @@ impl Slot {
                 let tri = (1.0 - (2.0 * p - 1.0).abs()) as f32;
                 let delay = (min + span * tri).clamp(1.0, (FLANGE_MAX - 2) as f32);
                 let delayed = self.flange.read(side, delay as f64);
+                let low = flush(*x * (1.0 - lp) + self.flange_lp[side] * lp);
+                self.flange_lp[side] = low;
+                let high = *x - low;
                 // Normalised feedback: resonant, but never above unity.
-                written[side] = flush(*x * (1.0 - fb) + delayed * fb);
+                written[side] = flush(high * (1.0 - fb) + delayed * fb);
                 // Equal mix at full wet: the comb notches sweep.
-                *x = *x * (1.0 - 0.5 * w) + delayed * 0.5 * w;
+                *x += ((high + delayed) * 0.5 * makeup - high) * w;
             }
             self.flange.push(written[0], written[1]);
         }

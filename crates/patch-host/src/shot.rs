@@ -125,6 +125,19 @@ impl Shooter {
                 r.render(&mut buf, pw as usize);
             });
         }
+        // `PATCH_SHOT_SETTLE_MS=n`: let the Unit's timers run for n ms
+        // before the shot, so pictures drawn in Rust (waveforms, the
+        // analyser) are drawn again in a style set after the window was made.
+        let settle = std::env::var("PATCH_SHOT_SETTLE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(settle);
+        while std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            slint::platform::update_timers_and_animations();
+            adapter.request_redraw();
+            adapter.draw_if_needed(|r| {
+                r.render(&mut buf, pw as usize);
+            });
+        }
         // Type after the window has had its first frames, as the controller's
         // Setup-tab shots do. Headless windows don't receive the desktop's
         // activation event; focus-scoped shortcuts need it explicitly.

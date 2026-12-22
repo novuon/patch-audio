@@ -4,6 +4,10 @@
 //!   colour, type, the Module in the header, controls, corners);
 //! * Pro gear: the Patch style with layouts after club gear and the
 //!   reference designs (the Crossfader's strips, the Mixer's large trims).
+//! * Blueprint: the Patch layouts drawn as a technical drawing in the
+//!   theme's colours: one ink for lines and type, no filled cards or
+//!   controls, round pills, the accent outlining what is chosen
+//!   (docs/patch-style.md, Blueprint).
 //!
 //! Stored in
 //! `~/.config/omarchy-patch/styles`, one `key value` per line:
@@ -13,17 +17,18 @@
 //! dj-mixer patch
 //! ```
 //!
-//! Keys are a unit group (see [`group`]); values `classic`, `patch` or
-//! `pro` (`modern` and `house`, earlier names, still read as `patch`).
+//! Keys are a unit group (see [`group`]); values `classic`, `patch`,
+//! `pro` or `blueprint` (`modern` and `house`, earlier names, still read as `patch`).
 
 use std::path::PathBuf;
 
 /// The units whose layouts exist in both styles, as Settings lists them:
 /// (key, label).
-pub const UNITS: [(&str, &str); 5] = [
+pub const UNITS: [(&str, &str); 6] = [
     ("dj-mixer", "Crossfader"),
     ("decks", "Decks"),
     ("mixer", "Mixer"),
+    ("graph", "Router"),
     ("meters", "Meter"),
     ("dj", "DJ Booth"),
 ];
@@ -49,15 +54,17 @@ pub enum Style {
     Classic,
     Patch,
     Pro,
+    Blueprint,
 }
 
 impl Style {
-    pub const ALL: [Style; 3] = [Style::Classic, Style::Patch, Style::Pro];
+    pub const ALL: [Style; 4] = [Style::Classic, Style::Patch, Style::Pro, Style::Blueprint];
     pub fn name(self) -> &'static str {
         match self {
             Style::Classic => "classic",
             Style::Patch => "patch",
             Style::Pro => "pro",
+            Style::Blueprint => "blueprint",
         }
     }
     pub fn label(self) -> &'static str {
@@ -65,6 +72,7 @@ impl Style {
             Style::Classic => "Classic",
             Style::Patch => "Patch",
             Style::Pro => "Pro gear",
+            Style::Blueprint => "Blueprint",
         }
     }
     pub fn parse(s: &str) -> Option<Style> {
@@ -74,13 +82,18 @@ impl Style {
         }
         Style::ALL.into_iter().find(|v| v.name() == s)
     }
-    /// The Patch look (colour, type, header, controls): Patch and Pro gear.
+    /// The Patch look (colour, type, header, controls): Patch, Pro gear
+    /// and Blueprint (which draws the Patch layouts in lines).
     pub fn patch_style(self) -> bool {
         self != Style::Classic
     }
     /// The club-gear layouts: Pro gear only.
     pub fn pro(self) -> bool {
         self == Style::Pro
+    }
+    /// The line-drawn look: Blueprint only.
+    pub fn blueprint(self) -> bool {
+        self == Style::Blueprint
     }
 }
 
@@ -130,13 +143,15 @@ impl Styles {
         self.unit(group(surface)).unwrap_or(self.default)
     }
 
-    /// Cycle a unit: as all units → Classic → Patch → Pro gear → as all.
+    /// Cycle a unit: as all units → Classic → Patch → Pro gear → Blueprint
+    /// → as all.
     pub fn cycle_unit(&mut self, key: &str) {
         let next = match self.unit(key) {
             None => Some(Style::Classic),
             Some(Style::Classic) => Some(Style::Patch),
             Some(Style::Patch) => Some(Style::Pro),
-            Some(Style::Pro) => None,
+            Some(Style::Pro) => Some(Style::Blueprint),
+            Some(Style::Blueprint) => None,
         };
         self.overrides.retain(|(k, _)| k != key);
         if let Some(v) = next {
@@ -191,6 +206,10 @@ mod tests {
         s.cycle_unit("decks");
         s.cycle_unit("decks");
         assert_eq!(s.style("deck-d"), Style::Pro);
+        s.cycle_unit("decks");
+        assert_eq!(s.style("deck-a"), Style::Blueprint);
+        assert!(s.style("deck-a").patch_style() && s.style("deck-a").blueprint() && !s.style("deck-a").pro());
+        assert_eq!(s.render().lines().find(|l| l.starts_with("decks")), Some("decks blueprint"));
         s.cycle_unit("decks");
         assert_eq!(s.unit("decks"), None);
         assert_eq!(Styles::parse(&s.render()), s);

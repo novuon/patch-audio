@@ -23,6 +23,11 @@ mod play_history;
 use info::*;
 mod dj_ops;
 use dj_ops::*;
+mod agent_hold;
+mod duck;
+use duck::*;
+mod strips;
+use strips::*;
 mod mixer_ops;
 use mixer_ops::*;
 mod io_ops;
@@ -330,6 +335,7 @@ struct Shared {
     /// The last transition that played (from its start): what a DJ who
     /// heard it reports.
     previous_transition: Mutex<Option<Value>>,
+    feedback: Mutex<Option<String>>,
     workspace_control: Mutex<()>,
     /// Pacing changes are consumed by the planner between preparations.
     /// A request is tied to its set, so it cannot affect a newer session.
@@ -368,6 +374,9 @@ struct Shared {
     /// Auto Mix's final check only: its open stand-in has none.)
     #[allow(dead_code)]
     stem_review_ms: std::sync::atomic::AtomicU64,
+    /// Separate budget for reviews without a fully attached stem pair.
+    #[allow(dead_code)]
+    plain_review_ms: std::sync::atomic::AtomicU64,
     /// Display lanes: crossfader, faders A/B, then the decks' EQ knobs
     /// (A high, mid, low, filter, then B's): what the knobs show between
     /// a plan's steps, on the samples they sound at.
@@ -381,6 +390,8 @@ struct Shared {
     eq: Mutex<std::collections::BTreeMap<String, patch_core::eq::EqState>>,
     /// Applications with their own EQ: app name → engine channel ("app-1").
     app_eq: Mutex<std::collections::BTreeMap<String, String>>,
+    /// Ducking, and what wakes its thread when it is switched on.
+    duck: (Mutex<Duck>, std::sync::Condvar),
     /// Microphone channels in use (`mics.json`).
     mics: Mutex<std::collections::BTreeMap<String, MicSetup>>,
     /// The Pattern Unit's running pattern (`pattern.json`).
@@ -671,6 +682,8 @@ fn collector(s: Arc<Shared>) {
     let mut shm = crate::shm::Writer::create();
     let mut now = crate::shm::Now::empty();
     let mut idle_ticks = 0u32;
+    // The decks' levels before they are heard, while a screen asks.
+    let mut ahead: Option<Box<crate::ahead::Reader>> = None;
     loop {
         // A graph block arrives about every 21 ms at the usual quantum.
         // Drain it promptly so meters and sync do not wait another 10 ms.
@@ -701,7 +714,16 @@ fn collector(s: Arc<Shared>) {
         while h.len() > HISTORY {
             h.pop_front();
         }
+        let latest = h.back().map(|(_, b)| *b);
         drop(h);
+        if !s.analysis.ahead_wanted() {
+            ahead = None;
+            now.ahead_nsec = 0;
+        } else if let (Some(w), Some(b)) = (shm.as_mut(), latest.filter(|_| seq != before)) {
+            let a = ahead.get_or_insert_with(Default::default);
+            a.read(&s.params, &b, |chunk| w.ahead(&chunk));
+            now.ahead_nsec = a.program(&mut now.ahead_vu, &mut now.ahead_spectrum);
+        }
         idle_ticks = if seq == before {
             idle_ticks.saturating_add(1)
         } else {
@@ -1403,7 +1425,7 @@ fn handle(s: &Shared, req: &Value) -> Result<Value, String> {
             l.tick();
             Ok(json!("ok"))
         }
-        // {"op":"master","db"?,"mute"?}: the Patch mix's fader and mute.
+        // {"op":"master","db"?,"mute"?}: Program mix mute; gain is fixed at unity.
         "master" => op_master(s, req),
         "output" => {
             let mut l = s.links.lock().unwrap();
@@ -1411,6 +1433,8 @@ fn handle(s: &Shared, req: &Value) -> Result<Value, String> {
             l.tick();
             Ok(json!("ok"))
         }
+        // Ducking: {"op":"duck","on"?:true,"mic"?:"mic-1","depth_db"?:14,"threshold_db"?:-36}
+        "duck" => op_duck(s, req),
         "mic_monitor" => op_mic_monitor(s, req),
         "input_select" => select_input(s, req["source"].as_str().ok_or("no input source")?),
         "input_mix" => op_input_mix(s, req),
@@ -1435,7 +1459,7 @@ fn handle(s: &Shared, req: &Value) -> Result<Value, String> {
         // still playing, or come back if the new one failed.
         "retire" => op_retire(s, req),
         "unretire" => op_unretire(s, req),
-        // {"op":"fade","db":…,"ms":…}: master to `db`, linearly in gain.
+        // {"op":"fade","db":…,"ms":…}: engine handover only.
         "fade" => op_fade(s, req),
         "handover_complete" => {
             s.links.lock().unwrap().streams_enabled = true;
@@ -1473,7 +1497,7 @@ pub fn run(names: &[&str]) -> Result<(), String> {
     let params = Arc::new(Params::new(names));
     // A successor in a handover starts silent and fades in.
     if std::env::var_os("PATCH_ENGINE_SILENT").is_some() {
-        params.set_master(0.0);
+        params.set_handover_gain(0.0);
     }
     let mut rt = Box::new(Rt::new(params.clone()));
     // The rack's active plugins run in a plugin host process and join the
@@ -1520,6 +1544,7 @@ pub fn run(names: &[&str]) -> Result<(), String> {
         module_leases: Mutex::new(Default::default()),
         last_transition: Mutex::new(None),
         previous_transition: Mutex::new(None),
+        feedback: Mutex::new(None),
         workspace_control: Mutex::new(()),
         fast_mode_request: Mutex::new(None),
         paused_plan: Mutex::new(None),
@@ -1565,10 +1590,12 @@ pub fn run(names: &[&str]) -> Result<(), String> {
         plan: Mutex::new(None),
         visual_moves: Mutex::new(Default::default()),
         stem_review_ms: std::sync::atomic::AtomicU64::new(23_000),
+        plain_review_ms: std::sync::atomic::AtomicU64::new(18_000),
         auto: Mutex::new(AutoState::default()),
         eval: Mutex::new(Eval::default()),
         eq: Mutex::new(load_eq()),
         app_eq: Mutex::new(load_app_eq()),
+        duck: Default::default(),
         mics: Mutex::new(load_mics()),
         pattern: Arc::new(crate::pattern_service::Service::new(
             crate::session::state_dir().join("pattern.json"),
@@ -1624,6 +1651,7 @@ pub fn run(names: &[&str]) -> Result<(), String> {
         ("patch-history", play_history::record_plays),
         ("patch-plans", planner),
         ("patch-volume", system_volume),
+        ("patch-duck", ducker),
         ("patch-idle", idler),
         ("patch-health", health::health),
     ] {

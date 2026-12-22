@@ -87,8 +87,9 @@ export component Knob inherits VerticalLayout {
                 y: parent.height / 2 - Math.cos(parent.a) * parent.height / 2 * f - self.height / 2;
                 background: root.lit ? Theme.accent : Theme.text;
             }
-            // The track: 270°, from 7:30 to 4:30.
-            if Theme.patch-style: Path {
+            // The track: 270°, from 7:30 to 4:30. Blueprint draws no track:
+            // an open circle, its pointer, and the value as an accent arc.
+            if Theme.patch-style && !Theme.blueprint: Path {
                 width: parent.width;
                 height: parent.height;
                 viewbox-width: parent.c * 2;
@@ -103,7 +104,7 @@ export component Knob inherits VerticalLayout {
                 height: parent.height;
                 viewbox-width: parent.c * 2;
                 viewbox-height: parent.c * 2;
-                stroke: root.lit ? Theme.text-bright : Theme.text-faint;
+                stroke: Theme.blueprint ? (root.lit ? Theme.accent : Theme.ink-faint) : root.lit ? Theme.text-bright : Theme.text-faint;
                 stroke-width: 2px;
                 commands: "M " + parent.fx + " " + parent.fy + " A " + parent.rr + " " + parent.rr + " 0 " + (parent.large ? 1 : 0) + " " + parent.sweep + " " + parent.tx + " " + parent.ty;
             }
@@ -116,16 +117,17 @@ export component Knob inherits VerticalLayout {
                 border-radius: self.width / 2;
                 background: ta.pressed ? Theme.hover : Theme.raised;
                 border-width: 1px;
-                border-color: ta.has-hover ? Theme.text-faint : Theme.border-strong;
+                border-color: Theme.blueprint ? (ta.has-hover || ta.pressed ? Theme.accent : Theme.ink) : ta.has-hover ? Theme.text-faint : Theme.border-strong;
                 if !root.hide-pointer: Path {
                     property <float> bc: body.width / 1px / 2;
                     width: body.width;
                     height: body.height;
                     viewbox-width: self.bc * 2;
                     viewbox-height: self.bc * 2;
-                    stroke: root.live ? Theme.text-bright : Theme.text-faint;
-                    stroke-width: 2px;
-                    commands: "M " + (self.bc + Math.sin(dial.a) * self.bc * 0.25) + " " + (self.bc - Math.cos(dial.a) * self.bc * 0.25)
+                    stroke: root.live ? (Theme.blueprint ? Theme.ink : Theme.text-bright) : Theme.text-faint;
+                    stroke-width: Theme.blueprint ? 1.5px : 2px;
+                    property <float> from: Theme.blueprint ? 0 : 0.25;
+                    commands: "M " + (self.bc + Math.sin(dial.a) * self.bc * self.from) + " " + (self.bc - Math.cos(dial.a) * self.bc * self.from)
                         + " L " + (self.bc + Math.sin(dial.a) * self.bc * 0.82) + " " + (self.bc - Math.cos(dial.a) * self.bc * 0.82);
                 }
             }

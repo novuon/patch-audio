@@ -19,6 +19,15 @@ Open the widget. It reads top to bottom the way you run a stream:
    **Server URL** and **Stream key** your streaming service gives you, once.
    They are remembered; **Copy URL** and **Copy key** copy them again.
 
+## Twitch
+
+On **Broadcast**, select **Twitch** and open **Twitch stream settings**.
+Copy the primary stream key from the Creator Dashboard and paste it into
+the masked field. The widget saves it separately from your custom RTMP key.
+On **Stream**, check the picture and sound, then choose **Go Live**.
+Twitch uses automatic server selection over RTMPS. End the current broadcast
+before switching destinations.
+
 ## The STREAM arranger
 
 **Arrange windows on STREAM** (or `omarchy-shell patch.streamer.arranger toggle`,
@@ -26,9 +35,30 @@ which you can bind to a key) opens STREAM drawn live by the compositor, with
 its windows outlined on top. Drag a window to move it and an edge or corner to
 resize it; edges snap to the picture, its centre lines, the grid and the other
 windows (hold Alt to place freely). Double-click fills the picture. The side
-panel sets exact positions, presets and opacity, sends other windows to STREAM
-and back, and runs the rotating background (`stream-bg`, if you have one).
-Arrow keys nudge 8 px, Shift 1 px, Ctrl resizes.
+panel sets exact positions, presets and opacity, and sends other windows to
+STREAM and back. Arrow keys nudge 8 px, Shift 1 px, Ctrl resizes.
+
+**STREAM's look**, in the same panel, gives STREAM its own theme and
+background, apart from the desktop's:
+
+- **Theme on STREAM**: Patch windows on STREAM take this Omarchy theme's
+  colours, and go back to the desktop's when they leave. Other apps keep the
+  desktop theme (an Omarchy theme applies to the whole system). Needs Patch
+  0.8.12 or later.
+- **Own background**: a picture, or a folder of pictures taking turns with a
+  crossfade, drawn on STREAM only. By default the STREAM theme's own
+  backgrounds.
+
+Both have shortcut commands: `omarchy-shell patch.streamer.arranger
+backgroundToggle`, `backgroundNext`, `backgroundPrevious`, and `theme <name>`
+(`theme desktop` for the desktop's).
+
+**Floating title bars** in the arranger’s Display section controls Omarchy’s
+extra title bars on floating Patch windows on STREAM. It defaults to off. A
+window sent back to the desktop gets its title bar back there.
+The choice survives display and compositor reloads. Window positions, sizes
+and Patch headers stay unchanged. The shortcut command is
+`omarchy-shell patch.streamer.arranger barsToggle`.
 
 **Clean screen** streams STREAM without the bar: STREAM grows by the bar's
 height and only the 1920×1080 below it is sent. Patch windows on STREAM show

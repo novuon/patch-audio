@@ -65,6 +65,8 @@ Panel {
   property string destKind: "rtmp"
   property string destTarget: ""
   property string destKey: ""
+  property string twitchKey: ""
+  readonly property bool twitch: root.destKind === "twitch"
   property string srtPassphrase: ""
   property string destMount: "patch"
   property string destUser: "source"
@@ -77,7 +79,7 @@ Panel {
   readonly property string bcState: Model.statusState(root.statusObj)
   readonly property bool isActive: Model.isActive(root.statusObj)
   readonly property bool isLive: root.bcState === "live"
-  readonly property bool sendsVideo: root.destKind === "rtmp" || root.destKind === "srt"
+  readonly property bool sendsVideo: root.twitch || root.destKind === "rtmp" || root.destKind === "srt"
   readonly property bool streamOnline: Boolean(root.monitorObj && root.monitorObj.online)
   readonly property int streamWindows: root.monitorObj ? (Number(root.monitorObj.windows) || 0) : 0
   readonly property real meterLevel: root.isActive && root.statusObj
@@ -89,7 +91,7 @@ Panel {
   readonly property string sentMbText: root.isActive && root.statusObj ? Model.formatMegabytes(root.statusObj.bytes) : "0.0"
   readonly property bool pictureWaiting: root.isActive && root.statusObj && root.statusObj.picture && root.statusObj.picture_live === false
   readonly property string statusNoteText: root.errorMessage !== "" ? root.errorMessage : Model.statusNote(root.statusObj)
-  readonly property string missingSetting: Model.missingSetting(root.destKind, root.destTarget, root.destKey)
+  readonly property string missingSetting: Model.missingSetting(root.destKind, root.destTarget, root.twitch ? root.twitchKey : root.destKey)
   readonly property bool ready: root.missingSetting === ""
 
   readonly property var videoOptions: Model.buildVideoOptions(
@@ -107,6 +109,7 @@ Panel {
   ]
   readonly property var kindOptions: [
     { value: "rtmp", label: strings.t("kind.rtmp") },
+    { value: "twitch", label: strings.t("kind.twitch") },
     { value: "srt", label: strings.t("kind.srt") },
     { value: "icecast", label: strings.t("kind.icecast") },
     { value: "file", label: strings.t("kind.file") }
@@ -165,7 +168,9 @@ Panel {
         preset: root.videoPreset,
         source: root.audioSource,
         sourceLabel: root.audioLabel,
-        clean: root.cleanWanted
+        clean: root.cleanWanted,
+        floatingTitleBars: root.floatingTitleBars,
+        background: { on: root.bgOn, source: root.bgSource, path: root.bgPath, seconds: root.bgSeconds }
       }, null, 2)
     }
     saveProc.running = true
@@ -177,6 +182,7 @@ Panel {
     saveSecretsProc.environment = {
       PATCH_STREAMER_SECRETS: JSON.stringify({
         rtmpKey: root.destKey,
+        twitchKey: root.twitchKey,
         srtPassphrase: root.srtPassphrase,
         icecastPassword: root.destPassword
       })
@@ -207,6 +213,7 @@ Panel {
       PATCH_STREAMER_CONFIG: JSON.stringify(Model.buildStartPayload({
         kind: root.destKind,
         target: root.destTarget,
+        twitchKey: root.twitchKey,
         key: root.destKind === "srt" ? root.srtPassphrase : root.destKey,
         mount: root.destMount,
         user: root.destUser,
@@ -338,10 +345,19 @@ Panel {
           if (parsed.user) root.destUser = String(parsed.user).slice(0, 256)
           if (parsed.picture && String(parsed.picture).startsWith("output:") || parsed.picture === "none")
             root.videoPicture = String(parsed.picture).slice(0, 80)
+          if (root.twitch && root.videoPicture === "none") root.videoPicture = "output:STREAM"
           if (parsed.preset) root.videoPreset = String(parsed.preset).slice(0, 16)
           if (parsed.source) root.audioSource = String(parsed.source).slice(0, 256)
           if (parsed.sourceLabel) root.audioLabel = String(parsed.sourceLabel).slice(0, 256)
           root.cleanWanted = parsed.clean === true
+          root.floatingTitleBars = parsed.floatingTitleBars === true
+          const b = parsed.background
+          if (b && typeof b === "object") {
+            root.bgOn = b.on === true
+            if (b.source === "theme" || b.source === "path") root.bgSource = b.source
+            if (typeof b.path === "string") root.bgPath = b.path.slice(0, 1024)
+            if (Number.isInteger(b.seconds)) root.bgSeconds = Math.max(0, Math.min(86400, b.seconds))
+          }
         }
       }
     }
@@ -361,6 +377,7 @@ Panel {
       onStreamFinished: {
         var parsed = Model.parseJson(text)
         if (parsed && typeof parsed === "object") {
+          if (root.twitchKey === "") root.twitchKey = String(parsed.twitchKey || "")
           if (root.destKey === "") root.destKey = String(parsed.rtmpKey || "")
           if (root.srtPassphrase === "") root.srtPassphrase = String(parsed.srtPassphrase || "")
           if (root.destPassword === "") root.destPassword = String(parsed.icecastPassword || "")
@@ -445,6 +462,38 @@ Panel {
 
   // ---- Clean screen and the arranger -----------------------------------------
 
+  // Hyprbars belongs to the compositor. Leave Patch's own frame, the
+  // broadcast crop and the floating window rectangles alone.
+  property bool floatingTitleBars: false
+  readonly property bool ownsBarRule: root.settingsLoaded && arrangerIpc.enabled
+  onOwnsBarRuleChanged: if (root.ownsBarRule) { barsAgain.restart(); root.reloadThemes(); opacityAgain.restart() }
+
+  function setFloatingTitleBars(show) {
+    root.floatingTitleBars = show
+    root.saveSettings()
+    barsAgain.restart()
+  }
+
+  Timer {
+    id: barsAgain
+    interval: 100
+    onTriggered: {
+      if (!root.ownsBarRule) return
+      if (barsProc.running) { restart(); return }
+      barsProc.command = ["hyprctl", "eval", Model.floatingBarRule(root.floatingTitleBars)]
+      barsProc.running = true
+    }
+  }
+
+  Process {
+    id: barsProc
+    stdout: StdioCollector { id: barsResult; waitForEnd: true }
+    onExited: function(code) {
+      if (code !== 0 || barsResult.text.trim() !== "ok")
+        root.errorMessage = strings.t("error.floatingBars")
+    }
+  }
+
   // Clean screen: STREAM streams without the bar, and Patch windows on it
   // without their header and key hints. Kept in settings and put back when
   // STREAM comes on, Hyprland reloads, or a Patch window arrives on STREAM.
@@ -495,6 +544,14 @@ Panel {
       if (name === "configreloaded" || name === "monitoraddedv2" || name === "monitorremovedv2"
           || name === "monitoradded" || name === "monitorremoved")
         root.holdCapture()
+      // Hyprland applies a rule's title bar setting when a window arrives and
+      // keeps it after the window leaves STREAM: giving the rule again makes it
+      // look at every window, so one back on the desktop gets its bar back.
+      if (root.ownsBarRule && (name === "configreloaded" || name === "monitoraddedv2" || name === "monitoradded"
+          || name === "movewindowv2" || name === "changefloatingmode"))
+        barsAgain.restart()
+      // A new Omarchy theme reloads Hyprland: STREAM follows it unless it has its own.
+      if (root.ownsBarRule && name === "configreloaded") { root.reloadThemes(); root.opacityRules = 0; opacityAgain.restart() }
     }
   }
 
@@ -516,6 +573,147 @@ Panel {
       if (code !== 0 && root.streamOnline) root.errorMessage = Model.lastErrorLine(cleanErr.text)
     }
   }
+
+  // ---- STREAM's look: its own background and theme ---------------------------
+  //
+  // The background is drawn on STREAM only, by the copy of this widget that
+  // owns the arranger. The theme is what Patch windows wear while they are on
+  // STREAM (Patch reads ~/.config/omarchy-patch/stream-theme.toml); other apps
+  // keep the desktop's theme.
+
+  property bool bgOn: false
+  property string bgSource: "theme"   // "theme": the STREAM theme's pictures; "path": a file or folder
+  property string bgPath: ""
+  property int bgSeconds: 180          // 0: one picture stays
+  property var bgPictures: []
+  property var themeNames: []
+  property string desktopTheme: ""
+  property string streamTheme: ""      // "" = as the desktop
+  readonly property string lookTheme: root.streamTheme !== "" ? root.streamTheme : root.desktopTheme
+
+  function setBackground(on) { root.bgOn = on; root.saveSettings(); picturesAgain.restart() }
+  function setBackgroundSource(source, path) {
+    root.bgSource = source
+    if (path !== undefined) root.bgPath = String(path).slice(0, 1024)
+    root.saveSettings()
+    picturesAgain.restart()
+  }
+  function setBackgroundSeconds(s) { root.bgSeconds = s; root.saveSettings() }
+  function nextBackground() { if (bgLoader.item) bgLoader.item.next() }
+  function previousBackground() { if (bgLoader.item) bgLoader.item.previous() }
+  function setStreamTheme(name) {
+    root.streamTheme = name
+    streamThemeProc.command = ["python3", root.helper, "stream-theme", name]
+    streamThemeProc.running = true
+    picturesAgain.restart()
+  }
+  function reloadThemes() { if (!themesProc.running) themesProc.running = true }
+
+
+  Process {
+    id: themesProc
+    command: ["python3", root.helper, "themes"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const v = Model.parseJson(text)
+        if (!v || !Array.isArray(v.themes)) return
+        root.themeNames = v.themes.map(String).slice(0, 200)
+        root.desktopTheme = String(v.desktop || "")
+        root.streamTheme = String(v.stream || "")
+        picturesAgain.restart()
+      }
+    }
+  }
+
+  Process {
+    id: streamThemeProc
+    stderr: StdioCollector { id: streamThemeErr; waitForEnd: true }
+    onExited: function(code) { if (code !== 0) root.errorMessage = Model.lastErrorLine(streamThemeErr.text) }
+  }
+
+  Timer {
+    id: picturesAgain
+    interval: 150
+    onTriggered: {
+      if (!root.bgOn || !root.ownsBarRule) return
+      if (picturesProc.running) { restart(); return }
+      picturesProc.command = root.bgSource === "path"
+        ? ["python3", root.helper, "pictures", "path", root.bgPath]
+        : ["python3", root.helper, "pictures", "theme", root.lookTheme]
+      picturesProc.running = true
+    }
+  }
+
+  Process {
+    id: picturesProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        const v = Model.parseJson(text)
+        root.bgPictures = Array.isArray(v) ? v.map(String) : []
+      }
+    }
+  }
+
+  Loader {
+    id: bgLoader
+    active: root.ownsBarRule && root.bgOn
+    sourceComponent: StreamBackground {
+      pictures: root.bgPictures
+      seconds: root.bgSeconds
+    }
+  }
+
+  // Window opacity on STREAM, per window title (set in the arranger, kept in
+  // ~/.config/omarchy-stream-preview/opacity.json): one named Hyprland rule per
+  // title, for windows on STREAM only. Hyprland applies it whenever such a
+  // window is there; a window on the desktop stays opaque.
+  property var opacityByTitle: ({})
+  property int opacityRules: 0
+
+  FileView {
+    id: opacityFile
+    path: (Quickshell.env("XDG_CONFIG_HOME") || ((Quickshell.env("HOME") || "") + "/.config")) + "/omarchy-stream-preview/opacity.json"
+    printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: {
+      try {
+        const data = JSON.parse(opacityFile.text())
+        const saved = data && typeof data.windows === "object" ? data.windows : {}
+        const out = {}
+        for (const k in saved) out[String(k).slice(0, 160)] = Math.max(20, Math.min(100, Number(saved[k]) || 100))
+        root.applyOpacity(out)
+      } catch (e) {}
+    }
+  }
+
+  function applyOpacity(map) {
+    root.opacityByTitle = map
+    opacityAgain.restart()
+  }
+
+  Timer {
+    id: opacityAgain
+    interval: 80
+    onTriggered: {
+      if (!root.ownsBarRule) return
+      if (opacityProc.running) { restart(); return }
+      const titles = Object.keys(root.opacityByTitle).filter(k => root.opacityByTitle[k] < 100).sort().slice(0, 64)
+      const lua = []
+      titles.forEach(function(title, i) {
+        lua.push(Model.opacityRule(i, title, root.opacityByTitle[title] / 100))
+      })
+      for (let i = titles.length; i < root.opacityRules; i++) lua.push(Model.opacityRuleOff(i))
+      root.opacityRules = titles.length
+      if (lua.length === 0) return
+      opacityProc.command = ["hyprctl", "eval", lua.join("\n")]
+      opacityProc.running = true
+    }
+  }
+
+  Process { id: opacityProc }
 
   // Every bar has a copy of this widget; only the one that answers the
   // arranger's IPC target keeps the clean screen and shows the arranger.
@@ -539,10 +737,17 @@ Panel {
   ShellIpc {
     id: arrangerIpc
     target: "patch.streamer.arranger"
-    function toggle(): void { root.arrangerLoaded = true; root.arrangerOpen = !root.arrangerOpen }
-    function open(): void { root.arrangerLoaded = true; root.arrangerOpen = true }
+    function toggle(): void { root.arrangerLoaded = true; root.arrangerOpen = !root.arrangerOpen; root.reloadThemes() }
+    function open(): void { root.arrangerLoaded = true; root.arrangerOpen = true; root.reloadThemes() }
     function close(): void { root.arrangerOpen = false }
+    function barsToggle(): void { root.setFloatingTitleBars(!root.floatingTitleBars) }
     function cleanToggle(): void { root.setClean(!root.cleanWanted) }
+    // STREAM's look: `... backgroundToggle`, `backgroundNext`, `backgroundPrevious`,
+    // `theme <name>` ("" or "desktop" for the desktop's).
+    function backgroundToggle(): void { root.setBackground(!root.bgOn) }
+    function backgroundNext(): void { root.nextBackground() }
+    function backgroundPrevious(): void { root.previousBackground() }
+    function theme(name: string): void { root.setStreamTheme(name === "desktop" ? "" : name) }
   }
 
   function openArranger() {
@@ -1023,7 +1228,7 @@ Panel {
               width: parent.width
               label: strings.t("field.video")
               value: root.videoPicture
-              options: root.videoOptions
+              options: root.twitch ? root.videoOptions.filter(o => o.value !== "none") : root.videoOptions
               enabled: !root.isActive
               foreground: root.fg
               fontFamily: root.ff
@@ -1122,7 +1327,7 @@ Panel {
                 width: parent.width
                 elide: Text.ElideMiddle
                 textFormat: Text.PlainText
-                text: root.destTarget !== ""
+                text: root.twitch ? strings.t("kind.twitch") : root.destTarget !== ""
                   ? strings.t("summary.target").arg(Model.labelFor(root.kindOptions, root.destKind)).arg(Model.displayTarget(root.destKind, root.destTarget))
                   : root.missingText()
                 color: root.fg
@@ -1156,9 +1361,10 @@ Panel {
             Segmented {
               options: root.kindOptions
               value: root.destKind
-              interactive: !root.isActive
+              interactive: !root.isActive && !root.busy
               onPicked: function(v) {
                 root.destKind = v
+                if (root.twitch && root.videoPicture === "none") root.videoPicture = "output:STREAM"
                 root.saveSettings()
               }
             }
@@ -1166,7 +1372,8 @@ Panel {
             Caption {
               width: parent.width
               wrapMode: Text.WordWrap
-              text: root.destKind === "srt" ? strings.t("hint.srt")
+              text: root.twitch ? strings.t("hint.twitch")
+                : root.destKind === "srt" ? strings.t("hint.srt")
                 : root.destKind === "icecast" ? strings.t("hint.icecast")
                 : root.destKind === "file" ? strings.t("hint.file")
                 : strings.t("hint.rtmp")
@@ -1174,9 +1381,29 @@ Panel {
           }
 
           Card {
-            title: strings.t("section.settings")
+            title: root.twitch ? strings.t("kind.twitch") : strings.t("section.settings")
+
+            Button {
+              visible: root.twitch && !root.isActive
+              text: strings.t("action.twitchDashboard")
+              bordered: true
+              foreground: root.fg
+              fontFamily: root.ff
+              onClicked: Qt.openUrlExternally("https://dashboard.twitch.tv/settings/stream")
+            }
 
             Field {
+              visible: root.twitch
+              label: strings.t("field.twitchKey")
+              value: root.twitchKey
+              secret: true
+              copyable: false
+              placeholder: strings.t("placeholder.key")
+              onEdited: function(v) { root.twitchKey = v; saveSecretsSoon.restart() }
+            }
+
+            Field {
+              visible: !root.twitch
               label: root.destKind === "file" ? strings.t("field.file") : strings.t("field.server")
               value: root.destTarget
               copyable: root.destKind !== "file"

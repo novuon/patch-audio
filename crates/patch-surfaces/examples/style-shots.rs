@@ -123,19 +123,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| vec![(720, 720), (720, 960), (540, 960)]);
         for (w, h) in sizes {
             // Let the frame renderer observe the new aspect ratio before capture.
-            let _ = shooter.render_component(&window, w, h);
+            let _ = shooter.render_component(&*window, w, h);
             // Frozen fixtures have no frame timer. A full style cycle invokes
             // the existing renderer and returns to Classic, in private config.
             for _ in 0..3 {
                 dj.invoke_scope_style_next();
             }
             shooter
-                .render_component(&window, w, h)
+                .render_component(&*window, w, h)
                 .save(out.join(format!("{name}-{w}x{h}.png")))?;
             // `PATCH_SHOT_TIME=N`: N full repaints (software renderer), the
             // median and worst ms per frame, to compare styles' cost.
             if let Some(n) = std::env::var("PATCH_SHOT_TIME").ok().and_then(|v| v.parse::<usize>().ok()) {
-                let mut ms = shooter.time_component(&window, w, h, n);
+                let mut ms = shooter.time_component(&*window, w, h, n);
                 ms.sort_by(f64::total_cmp);
                 println!(
                     "{name:<13} {w}x{h} median {:.2} ms  worst {:.2} ms",

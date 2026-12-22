@@ -15,6 +15,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[path = "ai_dj.rs"]
@@ -27,6 +28,7 @@ mod pattern_view;
 mod tidal_view;
 // The parts of AudioApp, by what they serve (app/).
 mod routing;
+mod router;
 mod player_bind;
 mod recorder;
 mod broadcast;
@@ -84,7 +86,7 @@ fn timestamp_utc() -> String {
 }
 use patch_host::HostedApp;
 
-patch_host::surface_window!(PatchWindow);
+patch_host::surface_window!(AudioWindow, PatchWindow);
 
 /// Headless screenshots of the real graph (`PATCH_SHOTS_LIVE=1`).
 fn live_shots() -> bool {
@@ -333,12 +335,10 @@ struct LibView {
     collection_view: Cell<Option<i64>>,
     /// Browse only the tracks under this folder (a source, or a folder in one).
     location: RefCell<String>,
-    /// Every row; the window's model holds only those in view.
-    all: RefCell<Vec<LibItem>>,
-    /// Each row's track (its URL), in the same order: the highlighted track
-    /// without filtering the whole library again (16,000 rows, several
-    /// times a poll, made the pre-listen HUD lag).
-    urls: RefCell<Vec<String>>,
+    /// Every row's track; the window's model holds only those in view.
+    rows: RefCell<Vec<Arc<LibraryItem>>>,
+    /// The library changed while the window was out of sight.
+    stale: Cell<bool>,
     first: Cell<usize>,
     shown: Cell<usize>,
     model: Rc<VecModel<LibItem>>,
@@ -427,12 +427,9 @@ pub struct AudioApp {
     /// The Plugins Unit's windows: the rack, faces, editors.
     plugins: plugins::PluginUi,
     provider: RefCell<Box<dyn AudioProvider>>,
-    nodes: Rc<VecModel<GNode>>,
-    edges: Rc<VecModel<GEdge>>,
     graph_dragging: Cell<bool>,
     graph_dirty: Cell<bool>,
-    midi_nodes: Rc<VecModel<GMidiNode>>,
-    midi_edges: Rc<VecModel<GMidiEdge>>,
+    router: router::RouterUi,
     virtual_devices: Rc<VecModel<GVirtualItem>>,
     strips: Rc<VecModel<StripItem>>,
     in_channels: Rc<VecModel<ChannelLevel>>,
@@ -508,7 +505,7 @@ pub struct AudioApp {
     net: network::NetView,
     // DJ booth unit
     decks: [Deck; 4],
-    library: RefCell<Vec<LibraryItem>>,
+    library: RefCell<Vec<Arc<LibraryItem>>>,
     library_keys: RefCell<Vec<(String, String, String)>>,
     library_loader: crate::library_worker::Loader,
     library_briefs: RefCell<HashMap<String, Brief>>,
@@ -618,6 +615,8 @@ pub struct AudioApp {
     /// engine both write cues, so the store's own modification time is what says
     /// this copy is stale — no message to miss, and no second source of truth.
     cues_stamp: Cell<Option<std::time::SystemTime>>,
+    /// A cue table being read off the UI thread.
+    cues_read: RefCell<Option<std::sync::mpsc::Receiver<HashMap<String, dj::Cues>>>>,
     mission_cues: RefCell<HashMap<String, f64>>,
     /// Last known playhead per deck: (seconds, when, playing, speed), for
     /// 60 fps beat phase without asking the players every frame.
@@ -714,7 +713,7 @@ pub struct AudioApp {
     /// What Light DJ shows of the service's session.
     light: RefCell<LightView>,
     /// The track last selected in any Library window (Light DJ queues it).
-    lib_selected: RefCell<Option<LibraryItem>>,
+    lib_selected: RefCell<Option<Arc<LibraryItem>>>,
     reference: Cell<MeterReference>,
     /// DJ stop was asked while a deck played: a second ask within 5 s stops.
     stop_armed: Cell<Option<Instant>>,
@@ -1014,15 +1013,12 @@ impl AudioApp {
         self.bind_sequencer(w);
         self.bind_pattern(w);
         self.bind_tidal(w);
+        self.bind_router(w);
         let s = w.global::<AudioState>();
-        s.set_nodes(self.nodes.clone().into());
         if let Some((on, name, _)) = self.plugin_node() {
             s.set_plugins_enabled(on);
             s.set_plugins_insert(if on { name.to_uppercase() } else { "OFF".into() }.into());
         }
-        s.set_edges(self.edges.clone().into());
-        s.set_midi_nodes(self.midi_nodes.clone().into());
-        s.set_midi_edges(self.midi_edges.clone().into());
         s.set_virtual_devices(self.virtual_devices.clone().into());
         s.set_strips(self.strips.clone().into());
         s.set_in_channels(self.in_channels.clone().into());
@@ -1068,7 +1064,6 @@ impl AudioApp {
             }};
         }
         on!(on_select, |a, id| a.select(&id));
-        on!(on_move_selection, |a, dx, dy| a.move_selection(dx, dy));
         on!(on_set_gain, |a, id, v| a.set_gain_pos(&id, v));
         on!(on_configure_application_strip, |a, id, name, keep| a.configure_application_strip(&id, &name, keep));
         on!(on_nudge_gain, |a, id, db| a.nudge_gain(&id, db));
@@ -1110,15 +1105,6 @@ impl AudioApp {
         on!(on_mic_profile, |a, ch, action, name| a.mic_profile(&ch, &action, &name));
         on!(on_voice_set, |a, ch, key, on, amount| a
             .voice_set(&ch, &key, on, amount));
-        on!(on_drop_at, |a, from, col, row| a.drop_at(&from, col, row));
-        on!(on_set_graph_dragging, |a, dragging| a.set_graph_dragging(dragging));
-        on!(on_drag_hover, |a, from, col, row| a.drag_hover(&from, col, row));
-        on!(on_disconnect_edge, |a, from, to| a.disconnect_edge(&from, &to));
-        on!(on_connect_midi, |a, out_id, in_id| a.connect_midi(out_id, in_id));
-        on!(on_midi_hover, |a, out_id, x, y| a.midi_hover(out_id, x, y));
-        on!(on_midi_drop, |a, out_id, x, y| a.midi_drop(out_id, x, y));
-        on!(on_disconnect_midi, |a, link_id| a.disconnect_midi(link_id));
-        on!(on_refresh_graph, |a| a.refresh_graph_now());
         on!(on_create_virtual, |a, kind| a.create_virtual(&kind));
         on!(on_destroy_virtual, |a, id| a.destroy_virtual(id));
         on!(on_restore_routing, |a| a.restore_routing());
@@ -1730,9 +1716,32 @@ fn glide(w: &PatchWindow) {
         "deck-b" => 1,
         "deck-c" => 2,
         "deck-d" => 3,
+        // Their beat lights, for the moment this frame is drawn (the tick's
+        // are up to a frame older).
+        s if s.starts_with("dj-mixer") || matches!(s, "dj" | "broadcast") => {
+            for i in 0..4 {
+                let g = GLIDE.with(|g| g.borrow()[i]);
+                if let (Some((t, speed, when)), Some(grid)) = (g.head, g.grid) {
+                    let t = t + speed * when.elapsed().as_secs_f64().min(0.1);
+                    set_phase(&w.global::<DjState>(), i, t, grid);
+                }
+            }
+            return;
+        }
         _ => return,
     };
     glide_deck(w, i);
+}
+
+/// Deck `i`'s beat in a window, at `t` seconds on its grid (bpm, offset).
+fn set_phase(d: &DjState, i: usize, t: f64, (bpm, offset): (f64, f64)) {
+    let phase = ((t - offset) / (60.0 / bpm)) as f32;
+    match i {
+        0 => d.set_phase_a(phase),
+        1 => d.set_phase_b(phase),
+        2 => d.set_phase_c(phase),
+        _ => d.set_phase_d(phase),
+    }
 }
 
 fn glide_deck(w: &PatchWindow, i: usize) {
@@ -1769,9 +1778,8 @@ fn glide_deck(w: &PatchWindow, i: usize) {
         match i { 0 => d.set_scope_a_shift(shift), 1 => d.set_scope_b_shift(shift), 2 => d.set_scope_c_shift(shift), _ => d.set_scope_d_shift(shift) }
         trace_glide(w, i, now, read, t, anchor);
     }
-    if let Some((bpm, offset)) = g.grid {
-        let phase = ((t - offset) / (60.0 / bpm)) as f32;
-        match i { 0 => d.set_phase_a(phase), 1 => d.set_phase_b(phase), 2 => d.set_phase_c(phase), _ => d.set_phase_d(phase) }
+    if let Some(grid) = g.grid {
+        set_phase(&d, i, t, grid);
     }
     // The Mini Booth's records: the beat from this smoothed playhead (or
     // two a second without a grid), written here only.

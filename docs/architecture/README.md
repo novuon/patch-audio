@@ -52,13 +52,14 @@ optimised implementation only when it passes the acceptance gate in
   links. A direct-ALSA backend can be added behind the same boundary.
 * **One timing model** ([ADR-005](ADR-005-timing-model.md)). Meters, DJ
   Booth, Light DJ, Recorder and visualisations all derive from the engine's
-  stamped cycles, never from GUI timers. Meter blocks travel in shared
+  stamped cycles, never from GUI timers. How what is drawn is kept on what
+  is heard, and the decks' motion smooth: [timing.md](timing.md). Meter blocks travel in shared
   memory (`meters.shm`, `crates/patch-engine/src/shm.rs`), not as JSON on
   the control socket.
 
 ## Where things live (crates)
 
-The workspace (0.8.7) has these 27 members (`members` in the root `Cargo.toml`).
+The workspace (0.8.7) has these 28 members (`members` in the root `Cargo.toml`).
 
 | Concern | Crate | Plane |
 |---|---|---|
@@ -83,10 +84,12 @@ The workspace (0.8.7) has these 27 members (`members` in the root `Cargo.toml`).
 | PipeWire/pactl integration, UI-side audio provider | `patch-pipewire` | control |
 | Windows, sessions, layouts, Hyprland | `patch-host` | UI |
 | Surfaces (Slint) | `patch-surfaces` | UI |
+| The windows Slint generates from them, compiled apart (depends on Slint alone) | `patch-windows` | UI |
 | Design-system Rust side | `patch-ui` | UI |
 | Slint build helper | `patch-build` | build |
 | Visualiser | `patch-visual` | UI |
 | Phone and browser remote (`127.0.0.1:8124`, Tailscale Serve in front) | `patch-remote` | frontend |
+| MCP server for AI agents (stdio, `omarchy-patch mcp`): tools, approvals; no control path of its own | `patch-mcp` | frontend |
 | `omarchy-patch` binary | `app` | UI + service entry |
 | Benchmarks | `patch-bench` | tooling |
 

@@ -281,12 +281,12 @@ component PlayerScreen inherits Rectangle {
             min-height: 42px;
             max-height: 110px;
             vertical-stretch: 1;
-            if root.d.has-wave: Image { width: parent.width; height: parent.height; source: root.d.wave-rest; image-fit: fill; }
+            if root.d.has-wave: Image { width: parent.width; height: parent.height; source: DjState.wave(root.d.wave-rest, Math.round(wave.width / 1phx), Math.round(wave.height / 1phx)); image-fit: fill; }
             if root.d.has-wave: Rectangle {
                 width: parent.width * clamp(root.d.progress, 0, 1);
                 height: parent.height;
                 clip: true;
-                Image { x: 0; width: wave.width; height: parent.height; source: root.d.wave-played; image-fit: fill; }
+                Image { x: 0; width: wave.width; height: parent.height; source: DjState.wave(root.d.wave-played, Math.round(wave.width / 1phx), Math.round(wave.height / 1phx)); image-fit: fill; }
             }
             if !root.d.has-wave: Rectangle { y: parent.height / 2; height: 1px; background: Theme.border-strong; }
             for c in root.d.cues: Rectangle {
@@ -829,10 +829,14 @@ component PhotoRunningWave inherits Rectangle {
     property <length> u: root.s * 1px;
     background: #000000;
     clip: true;
+    // The main trace's width in screen pixels (see DjState.scope-px).
+    property <int> strip-px: Math.round(self.width * 4 / root.span / 1phx) * 4;
+    init => { if (root.interactive) { DjState.scope-px = self.strip-px; DjState.scope-sized(); } }
+    changed strip-px => { if (root.interactive) { DjState.scope-px = self.strip-px; DjState.scope-sized(); } }
     Image {
         source: DjState.scope(root.deck);
         image-fit: fill;
-        width: parent.width * 16 / root.span; height: parent.height;
+        width: Theme.blueprint && root.interactive ? root.strip-px * 1phx : parent.width * 16 / root.span; height: parent.height;
         x: (parent.width - self.width) / 2 + (DjState.shift(root.deck)) * self.width;
         // Not 1: an unscaled image is snapped to whole pixels (see the
         // deck's strip in dj.slint).
@@ -891,12 +895,12 @@ component PhotoScreen inherits Rectangle {
             width: parent.width - 80 * root.u;
             height: 40 * root.u;
             background: #050505;
-            if root.d.has-wave: Image { width: parent.width; height: parent.height; source: root.d.wave-rest; image-fit: fill; }
+            if root.d.has-wave: Image { width: parent.width; height: parent.height; source: DjState.wave(root.d.wave-rest, Math.round(wave.width / 1phx), Math.round(wave.height / 1phx)); image-fit: fill; }
             if root.d.has-wave: Rectangle {
                 width: parent.width * clamp(root.d.progress, 0, 1);
                 height: parent.height;
                 clip: true;
-                Image { x: 0; width: wave.width; height: wave.height; source: root.d.wave-played; image-fit: fill; }
+                Image { x: 0; width: wave.width; height: wave.height; source: DjState.wave(root.d.wave-played, Math.round(wave.width / 1phx), Math.round(wave.height / 1phx)); image-fit: fill; }
             }
             for c[i] in root.d.cues: Rectangle {
                 visible: c >= 0;

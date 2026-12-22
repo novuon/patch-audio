@@ -887,3 +887,27 @@ mod tests {
         assert_eq!(request_line(&["eval", "a\nb"]), "/eval a\nb");
     }
 }
+
+/// Titles of the mapped windows of `class` on the output named `output`
+/// (empty when that output is not there). Two requests over Hyprland's
+/// socket, ~0.2 ms.
+pub fn titles_on_output(output: &str, class: &str) -> Option<std::collections::HashSet<String>> {
+    let monitors: serde_json::Value = serde_json::from_str(&hyprctl(&["monitors", "-j"])?).ok()?;
+    let Some(id) = monitors
+        .as_array()?
+        .iter()
+        .find(|m| m["name"].as_str() == Some(output))
+        .and_then(|m| m["id"].as_i64())
+    else {
+        return Some(Default::default());
+    };
+    let clients: serde_json::Value = serde_json::from_str(&hyprctl(&["clients", "-j"])?).ok()?;
+    Some(
+        clients
+            .as_array()?
+            .iter()
+            .filter(|c| c["class"].as_str() == Some(class) && c["monitor"].as_i64() == Some(id))
+            .filter_map(|c| c["title"].as_str().map(str::to_string))
+            .collect(),
+    )
+}

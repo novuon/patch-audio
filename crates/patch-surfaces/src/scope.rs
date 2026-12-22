@@ -20,6 +20,9 @@ pub struct Colors {
     pub bar: Color,
     pub accent: Color,
     pub clip: Color,
+    /// Blueprint: the waveform as thin strokes of one ink (`high`), a gap
+    /// between them, as a technical drawing draws a signal.
+    pub lines: bool,
 }
 
 /// How the waveform is drawn (switchable on the deck, kept in
@@ -125,6 +128,26 @@ fn blend(a: Rgba8Pixel, b: Color, alpha: f32) -> Rgba8Pixel {
     }
 }
 
+/// Blueprint's strokes on a strip `w` pixels wide: (pitch, stroke), whole
+/// pixels. About 200 across the strip, never closer than the overview's.
+/// The strip is drawn at the size it is shown (see `overview::STROKE_PITCH`).
+pub fn line_pitch(w: usize) -> (usize, usize) {
+    let pitch = (w / 200).max(crate::overview::STROKE_PITCH);
+    (pitch, (pitch + 1) / 3)
+}
+
+/// The strip's width in pixels for a window that shows `asked` (twice its
+/// visible part; 0: it did not say). A multiple of 4, so an anchor on
+/// `ANCHOR_S` is a whole pixel at every width.
+pub fn strip_width(asked: i32) -> u32 {
+    if asked <= 0 { 2400 } else { (asked as u32).clamp(64, 8192) / 4 * 4 }
+}
+
+/// Strips are drawn around multiples of this many seconds: a quarter of the
+/// strip, so on its pixel grid in every window, whatever its width, and a
+/// redrawn strip lands on the one it replaces.
+pub const ANCHOR_S: f64 = 4.0;
+
 pub fn render(width: u32, height: u32, v: &View, c: &Colors) -> SharedPixelBuffer<Rgba8Pixel> {
     let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
     let (w, h) = (width as usize, height as usize);
@@ -182,6 +205,9 @@ pub fn render(width: u32, height: u32, v: &View, c: &Colors) -> SharedPixelBuffe
         let full = outer as usize;
         let frac = outer - full as f32;
         let shade = |r: f32| -> [f32; 3] {
+            if c.lines {
+                return hi_c;
+            }
             if r <= e_hi {
                 lerp(hi_c, hm, if e_hi > 0.0 { r / e_hi } else { 1.0 })
             } else if r <= e_mid {
@@ -210,7 +236,7 @@ pub fn render(width: u32, height: u32, v: &View, c: &Colors) -> SharedPixelBuffe
         }
         // The tip, anti-aliased: no stair-stepped outline.
         if frac > 0.02 {
-            let col = lo_c;
+            let col = if c.lines { hi_c } else { lo_c };
             if m + full < h {
                 put(pixels, m + full, col, frac);
             }
@@ -234,6 +260,42 @@ pub fn render(width: u32, height: u32, v: &View, c: &Colors) -> SharedPixelBuffe
         (a + (b - a) * k) / 255.0
     };
     match style {
+        // Blueprint: one flat ink stroke per cell of the strip's pixel grid
+        // (counted from time 0, so the strokes move with the music and a
+        // redraw around a new anchor lands on the same ones), each the peak
+        // of its cell. The image is as many pixels as the window shows:
+        // scaled, the strokes beat against the screen's (2 on 4 of 2400 did,
+        // and 4 on 12 in the Mini Booth).
+        _ if c.lines => {
+            let (pitch, stroke) = line_pitch(w);
+            let base = (t0 / per_px).round() as i64;
+            let first = base.div_euclid(pitch as i64);
+            let last = (base + w as i64).div_euclid(pitch as i64);
+            for k in first..=last {
+                let xa = k * pitch as i64 - base;
+                let (ta, tb) = (t0 + xa as f64 * per_px, t0 + (xa + pitch as i64) as f64 * per_px);
+                if tb < 0.0 {
+                    continue;
+                }
+                let ia = (ta.max(0.0) * cps + 1e-6) as usize;
+                if ia >= cols.len() {
+                    break;
+                }
+                let ib = ((tb * cps - 1e-6).ceil() as usize).max(ia + 1).min(cols.len());
+                let mut m = [0u8; 3];
+                for col in &cols[ia..ib] {
+                    for b in 0..3 {
+                        m[b] = m[b].max(col[b]);
+                    }
+                }
+                let levels = m.map(|v| v as f32 / 255.0);
+                let past = v.playhead && tb <= v.at;
+                let off = ((pitch - stroke) / 2) as i64;
+                for x in (xa + off).max(0)..(xa + off + stroke as i64).min(w as i64) {
+                    column(pixels, x as usize, levels, past);
+                }
+            }
+        }
         Style::Classic | Style::Smooth => {
             // Classic: per pixel column, the peak of the columns it covers,
             // low band widest (darkest), then mid, then high on top
@@ -427,6 +489,7 @@ mod tests {
             bar: Color::from_rgb_u8(120, 120, 120),
             accent: Color::from_rgb_u8(255, 140, 0),
             clip: Color::from_rgb_u8(255, 0, 0),
+            lines: false,
         };
         for style in Style::ALL {
             let v = View {
@@ -467,6 +530,7 @@ mod tests {
             bar: Color::from_rgb_u8(120, 120, 120),
             accent: Color::from_rgb_u8(255, 140, 0),
             clip: Color::from_rgb_u8(255, 0, 0),
+            lines: false,
         };
         let v = View {
             detail: &detail,
@@ -508,6 +572,7 @@ mod tests {
             bar: Color::from_rgb_u8(120, 120, 120),
             accent: Color::from_rgb_u8(255, 140, 0),
             clip: Color::from_rgb_u8(255, 0, 0),
+            lines: false,
         };
         let v = View {
             detail: &detail,
@@ -520,12 +585,51 @@ mod tests {
             playhead: true,
             style: Style::Classic,
         };
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
-            std::hint::black_box(render(1200, 128, &v, &colors));
+        // Blueprint's strokes cost no more than the filled strip.
+        for lines in [false, true] {
+            let colors = Colors { lines, ..colors };
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(render(1200, 128, &v, &colors));
+            }
+            let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
+            eprintln!("{}: one frame {ms:.3} ms (lines {lines})", module_path!());
+            assert!(ms < 3.0, "one frame took {ms:.2} ms (lines {lines})");
         }
-        let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
-        assert!(ms < 3.0, "one frame took {ms:.2} ms");
+    }
+
+    /// Blueprint: at every window's width the strokes are the same whole
+    /// pixels, and a strip redrawn one anchor on lands on the old one.
+    #[test]
+    fn blueprint_strip_is_even_and_stays_put_at_every_width() {
+        let detail = crate::dj::demo_detail(0);
+        let c = Color::from_rgb_u8;
+        let (bg, ink) = (c(0, 0, 0), c(200, 200, 200));
+        let colors = Colors { bg, low: ink, mid: ink, high: ink, beat: bg, bar: bg, accent: bg, clip: bg, lines: true };
+        for asked in [783, 784, 1371, 2749, 7000] {
+            let w = strip_width(asked) as usize;
+            let strip = |at: f64| {
+                let v = View {
+                    detail: &detail, at, span: 16.0, grid: None, cues: Default::default(),
+                    looping: None, loop_on: false, playhead: false, style: Style::Classic,
+                };
+                render(w as u32, 112, &v, &colors)
+            };
+            let (old, new) = (strip(60.0), strip(60.0 + ANCHOR_S));
+            let (o, n) = (old.as_slice(), new.as_slice());
+            let row = 56 * w;
+            for x in 0..w * 3 / 4 {
+                assert_eq!(n[row + x], o[row + x + w / 4], "x {x} at {w}");
+            }
+            let (pitch, stroke) = line_pitch(w);
+            let on: Vec<bool> = o[row..row + w].iter().map(|p| p.r > 0).collect();
+            let starts: Vec<usize> = (1..w).filter(|&x| on[x] && !on[x - 1]).collect();
+            assert!(starts.len() > 50, "{} strokes at {w}", starts.len());
+            for s in &starts[..starts.len() - 1] {
+                assert_eq!((*s..s + pitch).filter(|&x| on[x]).count(), stroke, "at {s} of {w}");
+                assert_eq!((s - starts[0]) % pitch, 0);
+            }
+        }
     }
 
     /// The deck redraws its strip around a new anchor on the strip's pixel
@@ -544,6 +648,7 @@ mod tests {
             bar: c(120, 120, 120),
             accent: c(255, 140, 0),
             clip: c(255, 0, 0),
+            lines: false,
         };
         let px: f64 = 16.0 / 2400.0;
         let strip = |at: f64| {

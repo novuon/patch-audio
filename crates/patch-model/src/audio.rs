@@ -523,6 +523,12 @@ pub trait AudioProvider {
     fn deck_playheads(&self) -> Vec<Option<(f64, f64)>> {
         vec![]
     }
+    /// How far (seconds) `deck_playheads` is ahead of what is heard at this
+    /// moment, because a frame drawn now is only seen then; and how much
+    /// longer what the UI's tick sets takes to be drawn.
+    fn screen_lead(&self) -> (f64, f64) {
+        (0.0, 0.0)
+    }
     /// Per native deck, which track its playhead is in: a count that
     /// changes on every load, stamped with the playhead (empty without
     /// the engine).

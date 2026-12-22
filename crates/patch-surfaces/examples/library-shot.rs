@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let save = |name: &str, w: u32, h: u32| -> Result<(), Box<dyn std::error::Error>> {
         let path = out.join(name);
-        shooter.render_component(&window, w, h).save(&path)?;
+        shooter.render_component(&*window, w, h).save(&path)?;
         println!("{}", path.display());
         Ok(())
     };

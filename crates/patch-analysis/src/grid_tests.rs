@@ -424,3 +424,69 @@ fn every_kind_of_kick_lands_on_the_same_beat() {
         "each within 1.5 ms of its start: {errs:?}"
     );
 }
+
+/// Peak-time techno at 22.05 kHz: a kick that sweeps from its punch to its
+/// body, sixteenths of bass between the kicks, and an open hat on the
+/// off-beat, louder than the kick's click. The beats start at `first`.
+fn techno(bpm: f64, first: f64, secs: f64, rate: u32) -> Vec<f32> {
+    let r = f64::from(rate);
+    let beat = 60.0 / bpm;
+    let mut x = vec![0.0f32; (secs * r) as usize];
+    let mut add = |at: f64, len: f64, f: &mut dyn FnMut(f64) -> f64| {
+        let from = (at * r) as usize;
+        for i in 0..(len * r) as usize {
+            if let Some(v) = x.get_mut(from + i) {
+                *v += f(i as f64 / r) as f32;
+            }
+        }
+    };
+    let mut seed = 1u32;
+    let mut hiss = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f64::from(seed) / f64::from(u32::MAX) * 2.0 - 1.0
+    };
+    let mut k = 0;
+    while first + f64::from(k) * beat < secs - 1.0 {
+        let at = first + f64::from(k) * beat;
+        let mut phase = 0.0;
+        add(at, 0.3, &mut |t| {
+            phase += std::f64::consts::TAU * (48.0 + 130.0 * (-t * 30.0).exp()) / r;
+            0.7 * phase.sin() * (-t * 9.0).exp()
+        });
+        add(at, 0.006, &mut |t| 0.15 * hiss() * (-t * 600.0).exp());
+        for s in 1..4 {
+            add(at + f64::from(s) * beat / 4.0, 0.1, &mut |t| {
+                0.45 * (std::f64::consts::TAU * 50.0 * t).sin() * (-t * 14.0).exp()
+            });
+        }
+        let mut last = 0.0;
+        add(at + beat / 2.0, 0.12, &mut |t| {
+            let h = hiss();
+            let high = h - last;
+            last = h;
+            0.35 * high * (-t * 25.0).exp()
+        });
+        k += 1;
+    }
+    x
+}
+
+/// 2026-12-20: 18 of 100 peak-time techno tracks had their grid on the
+/// off-beat hat, and every blend with them was half a beat out.
+#[test]
+fn a_grid_sits_on_the_kick_not_on_the_off_beat_hat() {
+    let (rate, bpm, first) = (22_050, 132.0, 0.2);
+    let x = techno(bpm, first, 90.0, rate);
+    let beat = 60.0 / bpm;
+    let q = measure(&x, rate, bpm, first).expect("a grid");
+    let off = ((q.offset - first) / beat + 0.5).rem_euclid(1.0) - 0.5;
+    assert!(off.abs() * beat < 0.025, "{:.0} ms from the kick", off * beat * 1e3);
+    assert!(q.phase_confidence >= 0.35, "{}", q.phase_confidence);
+    // Told the off-beat, the kick is heard half a beat away, all the way
+    // through (whole samples per step never add up to a drift).
+    let (shift, clear) = kick_slot(&x, rate, beat, first + beat / 2.0, 32).expect("a kick");
+    assert!((shift.abs() - beat / 2.0).abs() < 0.03, "{shift}");
+    assert!(clear > 0.6, "{clear}");
+    let (shift, _) = kick_slot(&x, rate, beat, first, 32).unwrap();
+    assert!(shift.abs() < 0.03, "{shift}");
+}

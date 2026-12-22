@@ -34,15 +34,21 @@ impl AudioApp {
             .next()
             .map(|w| {
                 let t = w.global::<Theme>();
-                (t.get_text_dim(), t.get_text_faint(), t.get_bg_deeper())
+                // Blueprint: strokes of the ink, played in full, the rest faint.
+                if t.get_blueprint() {
+                    (t.get_ink(), t.get_ink().with_alpha(0.45), t.get_bg_deeper(), true)
+                } else {
+                    (t.get_text_dim(), t.get_text_faint(), t.get_bg_deeper(), false)
+                }
             });
-        let (dim, faint, meter_bg) = th.unwrap_or((
+        let (dim, faint, meter_bg, lines) = th.unwrap_or((
             slint::Color::from_rgb_u8(0x8a, 0x8a, 0x8d),
             slint::Color::from_rgb_u8(0x5a, 0x5a, 0x5a),
             slint::Color::from_rgb_u8(0x20, 0x20, 0x20),
+            false,
         ));
         let key = format!(
-            "{source}|{}|{:08x}{:08x}{:08x}",
+            "{source}|{}|{lines}|{:08x}{:08x}{:08x}",
             a.waveform.len(),
             dim.as_argb_encoded(),
             faint.as_argb_encoded(),
@@ -74,8 +80,9 @@ impl AudioApp {
                 (c.alpha() as f32 * alpha) as u8,
             ]
         };
-        let rest = slint::Image::from_rgba8(crate::overview::render(&wave, rgba(faint, 0.6)));
-        let played = slint::Image::from_rgba8(crate::overview::render(&wave, rgba(dim, 1.0)));
+        let draw = if lines { crate::overview::render_ink } else { crate::overview::render };
+        let rest = slint::Image::from_rgba8(draw(&wave, rgba(faint, if lines { 1.0 } else { 0.6 })));
+        let played = slint::Image::from_rgba8(draw(&wave, rgba(dim, 1.0)));
         // The AI timeline's strokes: a white mask the deck tints (the theme's
         // faint ink, the accent where played). Drawn in the deepest
         // background colour they all but vanished on a dark theme.

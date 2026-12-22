@@ -89,6 +89,22 @@ export global VisualState {
     // True fullscreen: only the animation (no header, footer or caption).
     in property <bool> bare;
     callback toggle-fullscreen();
+    // Tokyo viewer controls (synced with the Tokyo window via state dir).
+    in-out property <bool> tokyo-auto-flight;
+    in-out property <bool> tokyo-rise;
+    in-out property <int> tokyo-season;
+    in-out property <bool> tokyo-winter;
+    in-out property <bool> tokyo-inspect;
+    in-out property <bool> tokyo-beat-count: true;
+    in-out property <int> tokyo-label-size: 70;
+    in-out property <int> tokyo-label-opacity: 85;
+    in-out property <int> tokyo-offset-ms: 0;
+    in-out property <bool> tokyo-fullscreen;
+    callback tokyo-changed();
+    callback tokyo-open();
+    // Without the viewer its tab would control nothing: it is not shown.
+    in-out property <bool> tokyo-installed;
+    in-out property <string> tokyo-message;
 }
 
 component ShowControl inherits HorizontalLayout {
@@ -406,7 +422,7 @@ export component VisualControlsSurface inherits Rectangle {
         width: panel-scroll.width;
         padding: Theme.s3; spacing: Theme.s2;
         HorizontalLayout {
-            for name[i] in ["Scenes", "Choreography", "Layers"]: Button { text: name; compact: true; lit: VisualState.panel-tab == i; clicked => { VisualState.panel-tab = i; } }
+            for name[i] in VisualState.tokyo-installed ? ["Scenes", "Choreography", "Layers", "Tokyo"] : ["Scenes", "Choreography", "Layers"]: Button { text: name; compact: true; lit: VisualState.panel-tab == i; clicked => { VisualState.panel-tab = i; } }
         }
         Text { text: VisualState.current-family + " · " + VisualState.current-scene; color: Theme.text-bright; font-size: Theme.fs-small; font-family: Theme.font; wrap: word-wrap; }
         if VisualState.panel-tab == 0: VerticalLayout {
@@ -476,6 +492,61 @@ export component VisualControlsSurface inherits Rectangle {
             Text { text: "Chest"; color: Theme.text-dim; font-size: Theme.fs-small; font-family: Theme.font; vertical-alignment: center; }
             for name[i] in ["P.", "Omarchy", "Off"]: Button { text: name; compact: true; lit: VisualState.emblem == i; clicked => { VisualState.emblem = i; VisualState.layers-changed(); } }
         }
+        }
+        if VisualState.panel-tab == 3 && VisualState.tokyo-installed: VerticalLayout {
+            spacing: Theme.s2;
+            HorizontalLayout {
+                spacing: Theme.s2;
+                Button { text: "Auto Flight " + (VisualState.tokyo-auto-flight ? "ON" : "OFF"); compact: true; lit: VisualState.tokyo-auto-flight; clicked => { VisualState.tokyo-auto-flight = !VisualState.tokyo-auto-flight; VisualState.tokyo-changed(); } }
+                Button { text: VisualState.tokyo-rise ? "Street · C" : "Rise · C"; compact: true; lit: VisualState.tokyo-rise && !VisualState.tokyo-auto-flight; clicked => { VisualState.tokyo-auto-flight = false; VisualState.tokyo-rise = !VisualState.tokyo-rise; VisualState.tokyo-changed(); } }
+            }
+            HorizontalLayout {
+                spacing: Theme.s1;
+                Button { text: "Tokyo Night"; compact: true; lit: VisualState.tokyo-season == 0; clicked => { VisualState.tokyo-season = 0; VisualState.tokyo-changed(); } }
+                Button { text: "Christmas"; compact: true; lit: VisualState.tokyo-season == 2; clicked => { VisualState.tokyo-season = 2; VisualState.tokyo-changed(); } }
+                Button { text: "Winter " + (VisualState.tokyo-winter ? "ON" : "OFF"); compact: true; lit: VisualState.tokyo-winter; clicked => { VisualState.tokyo-winter = !VisualState.tokyo-winter; VisualState.tokyo-changed(); } }
+            }
+            HorizontalLayout {
+                spacing: Theme.s2;
+                Button { text: "Inspect " + (VisualState.tokyo-inspect ? "ON" : "OFF"); compact: true; lit: VisualState.tokyo-inspect; clicked => { VisualState.tokyo-inspect = !VisualState.tokyo-inspect; VisualState.tokyo-changed(); } }
+                Button { text: "4 Bars " + (VisualState.tokyo-beat-count ? "ON" : "OFF"); compact: true; lit: VisualState.tokyo-beat-count; clicked => { VisualState.tokyo-beat-count = !VisualState.tokyo-beat-count; VisualState.tokyo-changed(); } }
+                Button { text: "Reset labels"; compact: true; clicked => { VisualState.tokyo-label-size = 70; VisualState.tokyo-label-opacity = 85; VisualState.tokyo-changed(); } }
+            }
+            HorizontalLayout {
+                spacing: Theme.s2;
+                Text { text: "Label size"; color: Theme.text-dim; font-size: Theme.fs-small; font-family: Theme.font; vertical-alignment: center; horizontal-stretch: 1; }
+                HorizontalLayout {
+                    width: 150px;
+                    Slider { value: (VisualState.tokyo-label-size - 35) / 65; changed(v) => { VisualState.tokyo-label-size = Math.round(35 + v * 65); VisualState.tokyo-changed(); } }
+                    Text { width: 36px; text: VisualState.tokyo-label-size + "%"; color: Theme.text-dim; font-size: Theme.fs-tiny; font-family: Theme.font; vertical-alignment: center; }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.s2;
+                Text { text: "Label opacity"; color: Theme.text-dim; font-size: Theme.fs-small; font-family: Theme.font; vertical-alignment: center; horizontal-stretch: 1; }
+                HorizontalLayout {
+                    width: 150px;
+                    Slider { value: VisualState.tokyo-label-opacity / 100; changed(v) => { VisualState.tokyo-label-opacity = Math.round(v * 100); VisualState.tokyo-changed(); } }
+                    Text { width: 36px; text: VisualState.tokyo-label-opacity + "%"; color: Theme.text-dim; font-size: Theme.fs-tiny; font-family: Theme.font; vertical-alignment: center; }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.s2;
+                Text { text: "Beat offset"; color: Theme.text-dim; font-size: Theme.fs-small; font-family: Theme.font; vertical-alignment: center; horizontal-stretch: 1; }
+                HorizontalLayout {
+                    width: 196px;
+                    spacing: Theme.s1;
+                    Slider { value: (VisualState.tokyo-offset-ms + 150) / 300; changed(v) => { VisualState.tokyo-offset-ms = Math.round(-150 + v * 300); VisualState.tokyo-changed(); } }
+                    Text { width: 46px; text: (VisualState.tokyo-offset-ms > 0 ? "+" : "") + VisualState.tokyo-offset-ms + "ms"; color: Theme.text-dim; font-size: Theme.fs-tiny; font-family: Theme.font; vertical-alignment: center; }
+                    Button { text: "0"; compact: true; clicked => { VisualState.tokyo-offset-ms = 0; VisualState.tokyo-changed(); } }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.s2;
+                Button { text: "Open Tokyo"; compact: true; lit: true; clicked => { VisualState.tokyo-open(); } }
+                Button { text: "Fullscreen " + (VisualState.tokyo-fullscreen ? "ON" : "OFF"); compact: true; lit: VisualState.tokyo-fullscreen; clicked => { VisualState.tokyo-fullscreen = !VisualState.tokyo-fullscreen; VisualState.tokyo-changed(); } }
+            }
+            Text { text: VisualState.tokyo-message != "" ? VisualState.tokyo-message : "Tokyo shortcuts: A Auto Flight · C Rise · S Lighting · W Winter · L Inspect · F Fullscreen"; color: Theme.text-faint; font-size: Theme.fs-tiny; font-family: Theme.font; wrap: word-wrap; }
         }
         Text { text: VisualState.layers-gpu ? "Shared Director · live mix" : "Layers need OpenGL · existing visuals remain active"; color: Theme.text-faint; font-size: Theme.fs-tiny; font-family: Theme.font; wrap: word-wrap; }
     }

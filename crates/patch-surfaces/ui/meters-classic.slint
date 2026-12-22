@@ -127,7 +127,8 @@ component LoudnessHistory inherits Rectangle {
         fit: fill;
         commands: AudioState.lufs-area;
         // A soft area under the line: the history is context, not a signal.
-        fill: Theme.text-faint.with-alpha(0.32);
+        // Blueprint: no area, the line alone.
+        fill: Theme.blueprint ? transparent : Theme.text-faint.with-alpha(0.32);
         stroke-width: 0;
     }
     if root.values.length > 0: Path {
@@ -139,8 +140,8 @@ component LoudnessHistory inherits Rectangle {
         viewbox-height: 1;
         fit: fill;
         commands: AudioState.lufs-line;
-        stroke: Theme.text-dim;
-        stroke-width: 1px;
+        stroke: Theme.blueprint ? Theme.accent : Theme.text-dim;
+        stroke-width: Theme.blueprint ? 1.5px : 1px;
     }
     // Targets: −23 LUFS (EBU R128) and −14 LUFS (streaming).
     for g in [{ lufs: -23, label: "−23" }, { lufs: -14, label: "−14" }]: Rectangle {

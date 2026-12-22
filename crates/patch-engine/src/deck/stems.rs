@@ -663,6 +663,36 @@ fn apply_ramps(queue: &RampQueue, epoch: &AtomicU64, packed_gain: &AtomicU64, sa
     gain
 }
 
+/// The gain [`apply_ramps`] will have at `sample`, without moving the queue
+/// (a reader ahead of the callback must not consume its moves).
+fn gain_at(queue: &RampQueue, epoch: &AtomicU64, packed_gain: &AtomicU64, sample: u64) -> f32 {
+    let mut gain = f32::from_bits(packed_gain.load(Ordering::Acquire) as u32);
+    let tail = queue.tail.load(Ordering::Acquire);
+    for head in queue.head.load(Ordering::Acquire)..tail {
+        let event = &queue.events[head as usize % MAX_RAMPS_PER_GAIN_CONTROL];
+        if event.epoch.load(Ordering::Acquire) != epoch.load(Ordering::Acquire) {
+            continue;
+        }
+        let at = event.at.load(Ordering::Relaxed);
+        if sample < at {
+            break;
+        }
+        let duration = event.duration.load(Ordering::Relaxed);
+        let fraction = if duration == 0 {
+            1.0
+        } else {
+            (sample - at).min(duration) as f32 / duration as f32
+        };
+        let from = f32::from_bits(event.from.load(Ordering::Relaxed));
+        let to = f32::from_bits(event.to.load(Ordering::Relaxed));
+        gain = from + (to - from) * fraction;
+        if fraction < 1.0 {
+            break;
+        }
+    }
+    gain
+}
+
 pub struct Mix {
     gains: [f32; CAPACITY],
     blend: f32,
@@ -684,6 +714,59 @@ impl Default for Mix {
     }
 }
 impl Mix {
+    /// What [`Mix::frame`] will make of these frames (`STRIDE` lanes each,
+    /// the first at graph sample `sample`), read ahead of the callback: no
+    /// control is moved and no stem meter written. The controls are read
+    /// once for all of `lanes` (a chunk of a few ms).
+    pub(crate) fn look_ahead(
+        &mut self,
+        p: &Controls,
+        lanes: &[f32],
+        bundle: bool,
+        sample: u64,
+        mut out: impl FnMut([f32; 2]),
+    ) {
+        if !bundle && self.blend == 0.0 {
+            let g = gain_at(&p.original_ramps, &p.original_epoch, &p.original_gain, sample);
+            for a in lanes.chunks_exact(STRIDE) {
+                out([a[0] * g, a[1] * g]);
+            }
+            return;
+        }
+        let original_gain = if bundle {
+            1.0
+        } else {
+            gain_at(&p.original_ramps, &p.original_epoch, &p.original_gain, sample)
+        };
+        let solo = p.slots.iter().any(|s| s.solo.load(Ordering::Acquire));
+        let target: [f32; CAPACITY] = std::array::from_fn(|i| {
+            let s = &p.slots[i];
+            if s.mute.load(Ordering::Acquire) || solo && !s.solo.load(Ordering::Acquire) {
+                0.0
+            } else {
+                gain_at(&s.ramps, &s.epoch, &s.gain, sample)
+            }
+        });
+        let untouched = !solo
+            && p.slots.iter().zip(target).all(|(s, gain)| {
+                (gain - 1.0).abs() < 1e-3
+                    && s.ramps.head.load(Ordering::Acquire) >= s.ramps.tail.load(Ordering::Acquire)
+            });
+        let heard = bundle && p.enabled.load(Ordering::Acquire) && !untouched;
+        for a in lanes.chunks_exact(STRIDE) {
+            self.blend += (if heard { 1.0 } else { 0.0 } - self.blend).clamp(-1.0 / 64.0, 1.0 / 64.0);
+            let mut sum = [0.0f32; 2];
+            for (i, (gain, target)) in self.gains.iter_mut().zip(target).enumerate() {
+                *gain += (target - *gain).clamp(-1.0 / 64.0, 1.0 / 64.0);
+                sum[0] += a[(i + 1) * 2] * *gain;
+                sum[1] += a[(i + 1) * 2 + 1] * *gain;
+            }
+            out(std::array::from_fn(|c| {
+                (a[c] * (1.0 - self.blend) + sum[c] * self.blend) * original_gain
+            }));
+        }
+    }
+
     pub fn frame(&mut self, p: &Controls, a: &[f32], bundle: bool, sample: u64) -> [f32; 2] {
         let f = self.frame_with_send(p, a, bundle, sample, None);
         [f[0], f[1]]

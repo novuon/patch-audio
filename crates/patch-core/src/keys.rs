@@ -210,9 +210,15 @@ pub const SURFACES: &[(&str, &[Hint])] = &[
     (
         "graph",
         &[
-            h("drag ▸", "patch", &["mouse:drag"]),
+            h("drag ▸", "connect", &["mouse:drag"]),
+            h("c", "connect to…", &["c"]),
+            h("del", "disconnect", &["del"]),
+            h("u", "undo", &["u"]),
             h("←↑↓→", "move", &["left", "up", "down", "right"]),
+            h("space", "mute", &["space"]),
             h("enter", "inspect", &["enter"]),
+            h("1–3", "Graph · Matrix · MIDI", &["1", "2", "3"]),
+            h("s", "stereo · left and right", &["s"]),
             h("r", "through Patch", &["r"]),
         ],
     ),

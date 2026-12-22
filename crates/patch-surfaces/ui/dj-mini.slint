@@ -101,13 +101,13 @@ component Overview inherits Rectangle {
     background: Theme.bg-deeper;
     border-radius: 2px;
     clip: true;
-    if root.d.has-wave: Image { width: parent.width; height: parent.height; source: root.d.wave-rest; image-fit: fill; }
+    if root.d.has-wave: Image { width: parent.width; height: parent.height; source: DjState.wave(root.d.wave-rest, Math.round(root.width / 1phx), Math.round(root.height / 1phx)); image-fit: fill; }
     if root.d.has-wave: Rectangle {
         x: 0px;
         width: parent.width * clamp(root.d.progress, 0, 1);
         height: parent.height;
         clip: true;
-        Image { x: 0px; width: root.width; height: parent.height; source: root.d.wave-played; image-fit: fill; }
+        Image { x: 0px; width: root.width; height: parent.height; source: DjState.wave(root.d.wave-played, Math.round(root.width / 1phx), Math.round(root.height / 1phx)); image-fit: fill; }
     }
     if !root.d.has-wave: Rectangle { y: (parent.height - 1px) / 2; height: 1px; background: Theme.border-strong; }
     if root.d.loop-on && root.d.loop-from >= 0: Rectangle {
@@ -148,6 +148,7 @@ component DeckHead inherits Rectangle {
     property <length> wave-h: root.tight ? 10px : 14px;
     property <length> line-h: root.height - root.wave-h - Theme.s2;
     property <string> clock: root.d.loaded ? root.d.time + " / " + root.d.length : "0:00 / 0:00";
+    property <string> artist-line: !root.d.loaded ? "" : root.d.artist + (root.d.key != "—" ? "  ·  " + root.d.key : "") + (root.d.analysing ? "  ·  analysing" : "");
     // the identity line
     HorizontalLayout {
         x: 0px;
@@ -163,11 +164,24 @@ component DeckHead inherits Rectangle {
         }
         if !root.mirror: VerticalLayout { alignment: center; horizontal-stretch: 0; Key { width: root.line-h; height: root.line-h; icon: "load"; icon-size: 12px; clicked => { root.load(); } } }
         if !root.mirror: VerticalLayout { alignment: center; horizontal-stretch: 0; Letter { letter: root.deck.to-uppercase(); lit: root.d.playing; } }
-        VerticalLayout {
-            alignment: center;
+        // Title and artist on one line: the slim header (8d06a78) has no
+        // room for two, and the artist line ran under the overview.
+        HorizontalLayout {
             horizontal-stretch: 1;
             min-width: 0px;
-            spacing: 0px;
+            spacing: Theme.s3;
+            alignment: root.mirror ? end : start;
+            if root.mirror && !root.tight: Text {
+                text: root.artist-line;
+                color: Theme.text-dim;
+                font-family: Theme.font;
+                font-size: Theme.fs-tiny;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
             title := Text {
                 text: root.d.loaded ? root.d.title : "Load a track";
                 color: root.d.loaded ? Theme.text-bright : Theme.text-faint;
@@ -175,15 +189,19 @@ component DeckHead inherits Rectangle {
                 font-weight: 700;
                 font-size: root.tight ? Theme.fs : Theme.fs-large;
                 overflow: elide;
-                horizontal-alignment: root.mirror ? right : left;
+                horizontal-stretch: 0;
+                max-width: Math.max(0px, root.width * 0.62 - 2 * root.line-h);
+                vertical-alignment: center;
             }
-            if !root.tight: Text {
-                text: !root.d.loaded ? "" : root.d.artist + (root.d.key != "—" ? "  ·  " + root.d.key : "") + (root.d.analysing ? "  ·  analysing" : "");
+            if !root.mirror && !root.tight: Text {
+                text: root.artist-line;
                 color: Theme.text-dim;
                 font-family: Theme.font;
                 font-size: Theme.fs-tiny;
                 overflow: elide;
-                horizontal-alignment: root.mirror ? right : left;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                vertical-alignment: center;
             }
         }
         if root.mirror: VerticalLayout { alignment: center; horizontal-stretch: 0; Letter { letter: root.deck.to-uppercase(); lit: root.d.playing; } }
@@ -213,12 +231,16 @@ component Scope inherits Rectangle {
     property <DeckItem> d: DjState.item(root.deck);
     background: Theme.bg-deeper;
     clip: true;
+    property <int> strip-px: Math.round(self.width / 2phx) * 4;
+    init => { DjState.scope-px = self.strip-px; DjState.scope-sized(); }
+    changed strip-px => { DjState.scope-px = self.strip-px; DjState.scope-sized(); }
     if root.d.loaded && !root.d.live: Image {
         source: DjState.scope(root.deck);
         image-fit: fill;
-        width: parent.width * 2;
+        // Blueprint: the picture's own size, so its strokes stay even.
+        width: Theme.blueprint ? root.strip-px * 1phx : parent.width * 2;
         height: parent.height;
-        x: -parent.width / 2 + (DjState.shift(root.deck)) * parent.width * 2;
+        x: (parent.width - self.width) / 2 + (DjState.shift(root.deck)) * self.width;
         // See DeckSurface: an unscaled image snaps to whole pixels.
         transform-scale-x: 1.0001;
     }
@@ -604,7 +626,9 @@ component Channel inherits HorizontalLayout {
     property <DeckLevels> lv: DjState.levels(root.deck);
     property <EqKnobs> k: !DjState.eq-live ? { high: root.d.eq-high, mid: root.d.eq-mid, low: root.d.eq-low, filter: root.d.filter, high-text: root.d.eq-high-text, mid-text: root.d.eq-mid-text, low-text: root.d.eq-low-text, filter-text: root.d.filter-text } : DjState.knobs(root.deck);
     property <float> trim: DjState.input-trims[DjState.index(root.deck)];
-    property <length> knob: root.tight ? 18px : 24px;
+    // Four knobs with their names in the panel's height: at the window's
+    // own 1130 x 240 (tight) 18 px knobs pushed FILTER and LPF past the bottom.
+    property <length> knob: root.tight ? 16px : 24px;
     // Each knob's name, or its value while it is off centre ("−12.0 dB").
     property <length> label-w: root.tight ? 46px : 52px;
     // Names off: the narrowest windows.
@@ -619,7 +643,7 @@ component Channel inherits HorizontalLayout {
     }
     if root.mirror: VerticalLayout {
         spacing: Theme.s2;
-        Knob { size: root.knob; label-w: root.trim-w; label: "TRIM"; bare: root.bare; value: root.trim / 24; readout: (round(root.trim * 10) > 0 ? "+" : "") + (round(root.trim * 10) / 10 + 0) + " dB"; moved(v) => { DjState.set-input-trim(root.deck, v); } }
+        Knob { vertical-stretch: 0; size: root.knob; label-w: root.trim-w; label: "TRIM"; bare: root.bare; value: root.trim / 24; readout: (round(root.trim * 10) > 0 ? "+" : "") + (round(root.trim * 10) / 10 + 0) + " dB"; moved(v) => { DjState.set-input-trim(root.deck, v); } }
         HorizontalLayout { alignment: center; vertical-stretch: 1; Fader { width: root.tight ? 14px : 18px; value: DjState.gain(root.deck); changed(v) => { DjState.set-gain(root.deck, v); } } }
         // PFL: this deck in the headphones.
         Key { height: root.tight ? 16px : 22px; icon: "phones"; icon-size: 12px; lit: DjState.pfl(root.deck); clicked => { DjState.toggle-pfl(root.deck); } }
@@ -633,7 +657,7 @@ component Channel inherits HorizontalLayout {
     }
     if !root.mirror: VerticalLayout {
         spacing: Theme.s2;
-        Knob { size: root.knob; label-w: root.trim-w; label: "TRIM"; bare: root.bare; value: root.trim / 24; readout: (round(root.trim * 10) > 0 ? "+" : "") + (round(root.trim * 10) / 10 + 0) + " dB"; moved(v) => { DjState.set-input-trim(root.deck, v); } }
+        Knob { vertical-stretch: 0; size: root.knob; label-w: root.trim-w; label: "TRIM"; bare: root.bare; value: root.trim / 24; readout: (round(root.trim * 10) > 0 ? "+" : "") + (round(root.trim * 10) / 10 + 0) + " dB"; moved(v) => { DjState.set-input-trim(root.deck, v); } }
         HorizontalLayout { alignment: center; vertical-stretch: 1; Fader { width: root.tight ? 14px : 18px; value: DjState.gain(root.deck); changed(v) => { DjState.set-gain(root.deck, v); } } }
         // PFL: this deck in the headphones.
         Key { height: root.tight ? 16px : 22px; icon: "phones"; icon-size: 12px; lit: DjState.pfl(root.deck); clicked => { DjState.toggle-pfl(root.deck); } }
@@ -710,9 +734,12 @@ component XFader inherits Rectangle {
         animate x { duration: ta.pressed ? 0ms : 60ms; easing: ease-out; }
         width: root.cap-w;
         height: parent.height;
-        border-radius: 2px;
-        background: ta.pressed || ta.has-hover ? Theme.text-bright : Theme.text;
-        Rectangle { x: (parent.width - 2px) / 2; width: 2px; y: 4px; height: parent.height - 8px; background: Theme.bg-deeper; }
+        // Blueprint: an outlined cap on the ground.
+        border-radius: Theme.blueprint ? 4px : 2px;
+        background: Theme.blueprint ? (ta.pressed ? Theme.selection : Theme.bg) : ta.pressed || ta.has-hover ? Theme.text-bright : Theme.text;
+        border-width: Theme.blueprint ? 1px : 0px;
+        border-color: ta.pressed ? Theme.accent : Theme.ink;
+        Rectangle { x: (parent.width - (Theme.blueprint ? 1px : 2px)) / 2; width: Theme.blueprint ? 1px : 2px; y: 4px; height: parent.height - 8px; background: Theme.blueprint ? Theme.ink : Theme.bg-deeper; }
     }
     ta := TouchArea {
         mouse-cursor: ew-resize;

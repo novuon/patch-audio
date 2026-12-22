@@ -339,23 +339,11 @@ pub fn command(v: &Value) -> Result<Value, String> {
         "unit_master" => {
             let value = &v["value"];
             if !value.is_object() { return Err("Master command needs a value object".into()); }
-            if let Some(db) = value["gain_db"].as_f64()
-                && !(-120.0..=12.0).contains(&db)
-            {
-                return Err("Master gain is −120 to +12 dB".into());
+            if value.get("gain_db").is_some() {
+                return Err("Program mix is fixed at 0 dB".into());
             }
-            let gain = value["gain_db"].as_f64();
-            let mute = value["mute"].as_bool();
-            if value.get("gain_db").is_some_and(|v| !v.is_null() && gain.is_none())
-                || value.get("mute").is_some_and(|v| !v.is_null() && mute.is_none())
-            { return Err("Invalid master control value".into()); }
-            if mute.is_none() && gain.is_none() {
-                return Err("Master command needs gain or mute".into());
-            }
-            let mut request = json!({"op":"master"});
-            if let Some(db) = gain { request["db"] = json!(db); }
-            if let Some(muted) = mute { request["mute"] = json!(muted); }
-            Ok(request)
+            let mute = value["mute"].as_bool().ok_or("Master mute must be true or false")?;
+            Ok(json!({"op":"master","mute":mute}))
         }
         "mixer_eq" => {
             let deck = remote_deck(v)?;

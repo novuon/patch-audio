@@ -84,6 +84,117 @@ pub fn render(wave: &[[f32; 2]], col: [u8; 4]) -> SharedPixelBuffer<Rgba8Pixel> 
     img
 }
 
+thread_local! {
+    static LINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether the windows draw Blueprint (set every frame from the first
+/// window's Theme), for pictures made away from a window: the Library's
+/// preview.
+pub fn lines() -> bool {
+    LINES.with(|l| l.get())
+}
+pub fn set_lines(on: bool) {
+    LINES.with(|l| l.set(on));
+}
+/// The overview as `lines()` asks: the ink body in Blueprint (the window
+/// makes strokes of it, see `strokes`), else the shaded one.
+pub fn render_styled(wave: &[[f32; 2]], col: [u8; 4]) -> SharedPixelBuffer<Rgba8Pixel> {
+    if lines() { render_ink(wave, col) } else { render(wave, col) }
+}
+
+/// Blueprint's strokes in screen pixels: 2 px wide, 5 px apart. Every
+/// picture with strokes is drawn at the size it is shown, never scaled: a
+/// pitch that is not a whole number of pixels gives strokes of uneven width
+/// and brightness (interference), however wide apart they are.
+pub const STROKE_PITCH: usize = 5;
+pub const STROKE: usize = 2;
+
+/// Blueprint's overview before its strokes: one solid column a bin, its
+/// height the stroke's. `strokes` draws it for the size it is shown at.
+pub fn render_ink(wave: &[[f32; 2]], col: [u8; 4]) -> SharedPixelBuffer<Rgba8Pixel> {
+    let w = wave.len().max(1);
+    let mut img = SharedPixelBuffer::<Rgba8Pixel>::new(w as u32, HEIGHT);
+    let px = img.make_mut_slice();
+    for (x, [peak, rms]) in wave.iter().enumerate() {
+        // The peak sets the stroke; the loudness keeps quiet parts short.
+        let level = 0.55 * peak.clamp(0.0, 1.0) + 0.45 * (rms * 1.5).clamp(0.0, 1.0);
+        let half = ((HEIGHT as f32 * 0.43 * level) as usize).max(1);
+        let mid = HEIGHT as usize / 2;
+        for y in mid - half..mid + half {
+            px[y * w + x] = Rgba8Pixel { r: col[0], g: col[1], b: col[2], a: col[3] };
+        }
+    }
+    img
+}
+
+/// `ink` (from `render_ink`) as strokes on a picture of exactly `w` × `h`
+/// screen pixels, each stroke the highest of the columns in its cell.
+pub fn strokes(ink: &SharedPixelBuffer<Rgba8Pixel>, w: u32, h: u32) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h) = (w.clamp(1, 8192), h.clamp(1, 2048));
+    let mut img = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
+    let (iw, ih) = (ink.width() as usize, ink.height() as usize);
+    if iw == 0 || ih == 0 {
+        return img;
+    }
+    let src = ink.as_slice();
+    // The bodies are solid and centred: a column's filled rows above the
+    // middle are its height.
+    let heights: Vec<usize> = (0..iw)
+        .map(|x| (0..ih / 2).filter(|y| src[y * iw + x].a > 0).count())
+        .collect();
+    let Some(col) = src.iter().find(|p| p.a > 0).copied() else {
+        return img;
+    };
+    let px = img.make_mut_slice();
+    let (w, h) = (w as usize, h as usize);
+    for xa in (0..w).step_by(STROKE_PITCH) {
+        let from = (xa * iw / w).min(iw - 1);
+        let to = ((xa + STROKE_PITCH).min(w) * iw).div_ceil(w).clamp(from + 1, iw);
+        let top = heights[from..to].iter().copied().max().unwrap_or(0);
+        if top == 0 {
+            continue;
+        }
+        // Whole pixels, the same above and below the middle.
+        let bar = (top as f32 * h as f32 / ih as f32).max(0.5);
+        let ya = (h as f32 / 2.0 - bar).round().max(0.0) as usize;
+        for y in ya..(h - ya).max(ya + 1).min(h) {
+            for x in xa + 1..(xa + 1 + STROKE).min(w) {
+                px[y * w + x] = col;
+            }
+        }
+    }
+    img
+}
+
+/// `DjState.wave-strokes`: `strokes` of an overview picture, kept for the
+/// pictures and sizes on screen (the binding runs again whenever anything
+/// about its deck changes). The source is held beside the result, so its
+/// address names it.
+pub fn strokes_of(ink: slint::Image, w: i32, h: i32) -> slint::Image {
+    type Kept = (SharedPixelBuffer<Rgba8Pixel>, i32, i32, slint::Image);
+    thread_local! {
+        static KEPT: std::cell::RefCell<std::collections::VecDeque<Kept>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+    if w < 1 || h < 1 {
+        return slint::Image::default();
+    }
+    let Some(src) = ink.to_rgba8() else {
+        return slint::Image::default();
+    };
+    KEPT.with_borrow_mut(|kept| {
+        let at = src.as_slice().as_ptr();
+        if let Some(k) = kept.iter().find(|k| k.0.as_slice().as_ptr() == at && k.1 == w && k.2 == h) {
+            return k.3.clone();
+        }
+        let img = slint::Image::from_rgba8(strokes(&src, w as u32, h as u32));
+        if kept.len() >= 24 {
+            kept.pop_front();
+        }
+        kept.push_back((src, w, h, img.clone()));
+        img
+    })
+}
+
 /// Strokes along the AI timeline: 128 (64 read as dots, not a waveform).
 pub const ARC_BINS: usize = 128;
 /// Half a stroke's width, as a share of its cell (the rest is the gap).
@@ -166,6 +277,39 @@ mod tests {
             assert_eq!(px[(HEIGHT as usize - 1) * 3 + x].a, 0);
         }
         assert!(px[HEIGHT as usize / 2 * 3].a > 127);
+    }
+
+    /// At any size every stroke is the same whole pixels wide, solid, on
+    /// the same pitch: nothing left to interfere.
+    #[test]
+    fn blueprint_strokes_are_even_at_every_size() {
+        let ink = render_ink(&vec![[1.0, 0.8]; 1000], [10, 20, 30, 200]);
+        for (w, h) in [(490, 10), (491, 11), (333, 38), (1371, 80), (2600, 192)] {
+            let img = strokes(&ink, w, h);
+            assert_eq!((img.width(), img.height()), (w, h));
+            let row = &img.as_slice()[(h / 2 * w) as usize..][..w as usize];
+            for (x, p) in row.iter().enumerate() {
+                let on = (1..1 + STROKE).contains(&(x % STROKE_PITCH));
+                assert_eq!(p.a, if on { 200 } else { 0 }, "x {x} of {w}");
+            }
+        }
+        // A short loud hit is kept, and silence is a hairline.
+        let mut wave = vec![[0.0, 0.0]; 1000];
+        wave[500] = [1.0, 1.0];
+        let img = strokes(&render_ink(&wave, [1, 2, 3, 255]), 400, 40);
+        let tall = |x: usize| (0..40).filter(|y| img.as_slice()[y * 400 + x].a > 0).count();
+        assert!(tall(201) > 30);
+        assert!((1..=2).contains(&tall(1)));
+        assert!(strokes(&render_ink(&[], [0; 4]), 50, 9).as_slice().iter().all(|p| p.a == 0));
+    }
+
+    #[test]
+    fn strokes_are_drawn_once_for_a_picture_and_size() {
+        let src = slint::Image::from_rgba8(render_ink(&[[1.0, 0.8]; 100], [9; 4]));
+        let at = |i: slint::Image| i.to_rgba8().unwrap().as_slice().as_ptr();
+        assert_eq!(at(strokes_of(src.clone(), 80, 12)), at(strokes_of(src.clone(), 80, 12)));
+        assert_ne!(at(strokes_of(src.clone(), 80, 12)), at(strokes_of(src.clone(), 81, 12)));
+        assert_eq!(strokes_of(src, 0, 12).size().width, 0);
     }
 
     #[test]

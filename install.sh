@@ -814,10 +814,28 @@ fi
 mkdir -p "$APPS"
 install -m644 integration/desktop/*.desktop "$APPS/"
 # The app icon: the Module on an Ink tile (docs/patch-style.md).
-install -Dm644 integration/desktop/omarchy-patch.svg "$PREFIX/share/icons/hicolor/scalable/apps/omarchy-patch.svg"
+# On Omarchy, install themed templates for its icon sets so the dock and app
+# grid draw Patch in the active theme's colors (omarchy-theme-set-icons skips
+# any regular file already sitting in hicolor/scalable/apps).
+ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
+mkdir -p "$ICON_DIR"
+USER_ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+if command -v omarchy-theme-set-icons >/dev/null 2>&1 && [[ $ICON_DIR == "$USER_ICON_DIR" ]]; then
+  for set_dir in integration/desktop/icons/*; do
+    [[ -d $set_dir ]] || continue
+    set_name=${set_dir##*/}
+    install -Dm644 "$set_dir/omarchy-patch.svg.tpl" \
+      "$HOME/.config/omarchy/icons/$set_name/omarchy-patch.svg.tpl"
+  done
+  install -Dm644 integration/desktop/omarchy-patch.svg \
+    "$HOME/.config/omarchy/icons/original/omarchy-patch.svg"
+  [[ -f $ICON_DIR/omarchy-patch.svg && ! -L $ICON_DIR/omarchy-patch.svg ]] && rm -f "$ICON_DIR/omarchy-patch.svg"
+  omarchy-theme-set-icons >/dev/null 2>&1 || true
+fi
+[[ -e $ICON_DIR/omarchy-patch.svg ]] || install -Dm644 integration/desktop/omarchy-patch.svg "$ICON_DIR/omarchy-patch.svg"
 # The tray's alert icons (outside Omarchy: a take, a broadcast, a skip).
 install -m644 integration/desktop/omarchy-patch-red.svg integration/desktop/omarchy-patch-amber.svg \
-  "$PREFIX/share/icons/hicolor/scalable/apps/"
+  "$ICON_DIR/"
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" >/dev/null 2>&1 || true
 case ":$PATH:" in
   *":$BIN:"*) ;;

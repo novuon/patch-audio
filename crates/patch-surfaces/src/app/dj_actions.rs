@@ -10,13 +10,34 @@ impl AudioApp {
     /// library rather than through a message. Without this the booth kept its own
     /// stale copy until something reloaded it, which is why a cue set from hardware
     /// was invisible in an open window.
+    ///
+    /// Read off the UI thread: the library is written every few seconds
+    /// while the AI DJ plays, and each read held the waveforms for 44 ms.
     pub(super) fn refresh_cues(&self) {
+        use std::sync::mpsc::TryRecvError;
+        let read = self.cues_read.borrow().as_ref().map(|rx| rx.try_recv());
+        match read {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(done) => {
+                *self.cues_read.borrow_mut() = None;
+                if let Ok(cues) = done {
+                    *self.cues.borrow_mut() = cues;
+                }
+            }
+            None => {}
+        }
         let stamp = dj::library_stamp();
         if !dj::cues_are_stale(self.frozen, self.cues_stamp.get(), stamp) {
             return;
         }
         self.cues_stamp.set(stamp);
-        *self.cues.borrow_mut() = dj::load_cues();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("patch-cue-read".into())
+            .spawn(move || drop(tx.send(dj::load_cues())));
+        if started.is_ok() {
+            *self.cues_read.borrow_mut() = Some(rx);
+        }
     }
 
     pub(super) fn deck_index(id: &str) -> usize {
@@ -155,7 +176,8 @@ impl AudioApp {
             .get(i)
             .copied()
             .flatten()
-            .map(|(s, _)| s)
+            // Drawn ahead for the screen; a press goes by what is heard.
+            .map(|(s, step)| s - self.provider.borrow().screen_lead().0 * step)
             .unwrap_or(st.time);
         Some((secs - offset) * bpm / 60.0 - downbeat.unwrap_or(0) as f64)
     }
@@ -647,6 +669,11 @@ impl AudioApp {
         let st = self.decks[deck].status();
         if !st.loaded || !st.seekable {
             return;
+        }
+        // A table read before this edit would undo it; the edit's own
+        // write has the next second read it again.
+        if self.cues_read.borrow_mut().take().is_some() {
+            self.cues_stamp.set(None);
         }
         let mut all = self.cues.borrow_mut();
         let cues = all.entry(st.source.clone()).or_default();

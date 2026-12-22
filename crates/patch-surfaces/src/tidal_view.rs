@@ -1201,7 +1201,7 @@ mod tests {
     }
 
     /// A Tidal window with long code, for the pointer tests.
-    fn window(app: &Rc<AudioApp>) -> PatchWindow {
+    fn window(app: &Rc<AudioApp>) -> crate::AudioWindow {
         let _ = patch_host::shot::install();
         let v = &app.tidal;
         // Loaded already: the user's own code and settings stay unread.

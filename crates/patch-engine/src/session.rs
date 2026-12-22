@@ -628,8 +628,12 @@ pub fn now_s() -> u64 {
 /// Returns how many reports counted. The engine calls it at start and after
 /// each report; a few dozen small files, read off the audio thread.
 pub fn learn_from_reports() -> usize {
+    patch_ai::mix::set_learned(&transition_reports())
+}
+
+pub(crate) fn transition_reports() -> Vec<patch_ai::mix::Reported> {
     let now = now_s() as f64;
-    let reports: Vec<patch_ai::mix::Reported> = std::fs::read_dir(state_dir().join("reports"))
+    std::fs::read_dir(state_dir().join("reports"))
         .into_iter()
         .flatten()
         .flatten()
@@ -641,8 +645,7 @@ pub fn learn_from_reports() -> usize {
             why: v["why"].as_str().unwrap_or("").to_string(),
             technique: v["transition"]["technique"].as_str().unwrap_or("").to_string(),
         })
-        .collect();
-    patch_ai::mix::set_learned(&reports)
+        .collect()
 }
 
 pub fn state_dir() -> std::path::PathBuf {

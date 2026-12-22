@@ -41,7 +41,13 @@ impl AudioApp {
             artist: crate::visual::artist_of(&s.source),
             playing: true,
             level: lv[lead],
-            beat: ph[lead] as f64,
+            // Set by the tick, drawn with the next frame: where the beat
+            // will be then.
+            beat: if ph[lead] < 0.0 {
+                -1.0
+            } else {
+                ph[lead] as f64 + self.provider.borrow().screen_lead().1 * bpm / 60.0
+            },
             bpm,
             transition: on(0) && on(1),
             handover: None,

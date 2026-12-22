@@ -40,7 +40,14 @@ pub fn shots(rest: &[&str]) -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("screenshots"));
     patch_host::shot::install()?;
-    let files = patch_host::shot::unit_shots::<AudioApp>(&out, 1.5, rest.get(1).copied())?;
+    // `PATCH_SHOT_SCALE=1.25`: the display scale to draw at. Thin strokes can
+    // look even at one scale and interfere at another.
+    let scale = std::env::var("PATCH_SHOT_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| (0.5..=4.0).contains(s))
+        .unwrap_or(1.5);
+    let files = patch_host::shot::unit_shots::<AudioApp>(&out, scale, rest.get(1).copied())?;
     println!(
         "patch  {} images → {}",
         files.len(),

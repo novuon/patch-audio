@@ -65,35 +65,7 @@ impl AudioApp {
     /// Where takes go (looked up once: this runs at 5 Hz).
     pub(super) fn rec_dir() -> std::path::PathBuf {
         static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        DIR.get_or_init(Self::find_rec_dir).clone()
-    }
-
-    pub(super) fn find_rec_dir() -> std::path::PathBuf {
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"));
-        let music = std::fs::read_to_string(config.join("user-dirs.dirs"))
-            .ok()
-            .and_then(|s| {
-                s.lines().find_map(|line| {
-                    let value = line
-                        .trim()
-                        .strip_prefix("XDG_MUSIC_DIR=")?
-                        .trim()
-                        .trim_matches('"');
-                    let path = if let Some(rest) = value.strip_prefix("$HOME/") {
-                        home.join(rest)
-                    } else if value == "$HOME" {
-                        home.clone()
-                    } else {
-                        value.into()
-                    };
-                    path.is_absolute().then_some(path)
-                })
-            })
-            .unwrap_or_else(|| home.join("Music"));
-        music.join("Patch Recordings")
+        DIR.get_or_init(patch_record::takes::dir).clone()
     }
 
     pub(super) fn queue_record(&self, request: serde_json::Value) {
@@ -137,26 +109,7 @@ impl AudioApp {
         }
         let float = self.rec_float.get();
         let rate = self.provider.borrow().engine().sample_rate;
-        let stamp = timestamp_utc().replace(':', "");
-        let clean: String = src
-            .1
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == ' ' || c == '-' {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect();
-        let path = Self::rec_dir().join(format!(
-            "Patch {stamp} {}-{}.wav",
-            clean.split_whitespace().collect::<Vec<_>>().join(" "),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos()
-        ));
+        let path = Self::rec_dir().join(patch_record::takes::name(&src.1));
         let take = patch_record::daemon::Take {
             source: patch_record::daemon::Source::parse(&src.2).ok_or("bad source")?,
             label: src.1.clone(),

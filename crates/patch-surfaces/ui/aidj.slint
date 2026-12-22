@@ -212,6 +212,7 @@ component CandRow inherits Rectangle {
     height: lay.preferred-height;
     background: c.selected ? Theme.selection : ta.has-hover ? Theme.hover : transparent;
     border-width: c.locked ? 1px : 0px;
+    border-radius: Theme.r-bp;
     border-color: Theme.accent;
     ta := TouchArea { clicked => { AiDjState.pick(root.c.rank); } }
     lay := VerticalLayout {

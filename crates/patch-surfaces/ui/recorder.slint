@@ -46,6 +46,7 @@ component RecButton inherits Rectangle {
     height: 56px;
     background: ta.pressed ? Theme.selection : ta.has-hover ? Theme.hover : Theme.raised;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: recording ? Theme.accent : Theme.border-strong;
     HorizontalLayout {
         alignment: center;
@@ -90,6 +91,7 @@ component Chip inherits Rectangle {
     width: t.preferred-width + 20px;
     background: on ? Theme.accent-soft : ta.has-hover ? Theme.hover : transparent;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: on ? Theme.accent : Theme.border-strong;
     t := Text {
         text: root.text;

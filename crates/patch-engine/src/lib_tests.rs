@@ -19,6 +19,27 @@ fn solo_in_place_silences_the_others_and_mute_wins() {
 }
 
 #[test]
+fn ducking_turns_down_everything_but_the_mics_and_leaves_the_faders() {
+    let p = Params::new(&["bus", "mic-1", "deck-a", "stream-1"]);
+    p.set_gain(3, 0.5);
+    p.set_gain(2, 0.8);
+    p.set_dj_group(0.9, false);
+    p.set_duck(0.2);
+    assert!((p.side_gains(0)[0] - 0.2).abs() < 1e-6);
+    assert!((p.side_gains(3)[0] - 0.1).abs() < 1e-6);
+    assert_eq!(p.side_gains(1)[0], 1.0, "the voice stays");
+    assert_eq!(load(&p.gain[2]), 0.8, "a deck's own gain belongs to the DJ mixer");
+    assert!((p.booth_gain() - 0.18).abs() < 1e-6, "the decks go down on the Booth's fader");
+    // A fader moved under it: reported as set, heard ducked.
+    p.set_gain(3, 1.0);
+    p.set_dj_group(1.0, false);
+    assert_eq!(p.gain_of(3), 1.0);
+    assert!((p.side_gains(3)[0] - 0.2).abs() < 1e-6);
+    p.set_duck(1.0);
+    assert_eq!([p.side_gains(0)[0], p.side_gains(3)[0], p.booth_gain(), p.gain_of(2)], [1.0, 1.0, 1.0, 0.8]);
+}
+
+#[test]
 fn mic_solo_keeps_the_dj_booth_audible() {
     let p = Params::new(&["mic-1", "mic-2", "pattern", "deck-a", "app-1"]);
     p.set_solo(0, true);

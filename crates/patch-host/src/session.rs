@@ -31,7 +31,7 @@ pub fn minimum_size(surface: &str, declared: (u16, u16)) -> (u16, u16) {
     }
 }
 
-/// Implemented by each Unit crate for its generated `PatchWindow` via
+/// Implemented by each Unit crate for its window (the generated `PatchWindow`, wrapped) via
 /// [`surface_window!`](crate::surface_window).
 pub trait SurfaceWindow: Sized + 'static {
     fn window(&self) -> &slint::Window;
@@ -540,6 +540,10 @@ pub struct Session<U: HostedApp> {
     /// Ids of the built-in layouts: never overwritten or deleted.
     builtin_layouts: Vec<&'static str>,
     palette: RefCell<patch_ui::Palette>,
+    /// The theme chosen for windows on the STREAM display (Patch Streamer),
+    /// with its palette, and the windows wearing it now.
+    stream_palette: RefCell<Option<(patch_ui::stream_theme::StreamTheme, patch_ui::Palette)>>,
+    on_stream: RefCell<std::collections::HashSet<String>>,
     theme_watch: slint::Timer,
     /// Checks every window against its surface's minimum size.
     size_watch: slint::Timer,
@@ -582,6 +586,8 @@ impl<U: HostedApp> Session<U> {
             builtin_layouts,
             layout_shown: Cell::new(false),
             palette: RefCell::new(patch_ui::load_palette()),
+            stream_palette: RefCell::default(),
+            on_stream: RefCell::default(),
             theme_watch: slint::Timer::default(),
             size_watch: slint::Timer::default(),
             drawn_sizes: RefCell::default(),
@@ -622,8 +628,13 @@ impl<U: HostedApp> Session<U> {
                 if let Some(s) = me.upgrade() {
                     *s.palette.borrow_mut() = patch_ui::load_palette();
                     let styles = patch_ui::style::load();
+                    let on_stream = s.on_stream.borrow();
+                    let stream = s.stream_palette.borrow();
                     for (id, w) in s.windows.borrow().iter() {
-                        w.apply_theme(&s.palette.borrow());
+                        match stream.as_ref() {
+                            Some((_, p)) if on_stream.contains(id) => w.apply_theme(p),
+                            _ => w.apply_theme(&s.palette.borrow()),
+                        }
                         w.set_style(styles.style(id));
                     }
                 }
@@ -686,7 +697,55 @@ impl<U: HostedApp> Session<U> {
                 };
                 w.set_size_note(&note);
             }
+            s.sync_stream_theme();
         });
+    }
+
+    /// Windows on the STREAM display wear the theme chosen for it in Patch
+    /// Streamer; back on the desktop they wear the desktop's again. Asks
+    /// Hyprland only while a STREAM theme is chosen.
+    fn sync_stream_theme(&self) {
+        let theme = patch_ui::stream_theme::current();
+        let fresh = {
+            let mut cached = self.stream_palette.borrow_mut();
+            match (&theme, cached.as_ref()) {
+                (None, None) => false,
+                (None, Some(_)) => {
+                    *cached = None;
+                    true
+                }
+                (Some(t), Some((had, _))) if had == t => false,
+                (Some(t), _) => {
+                    *cached = Some((t.clone(), patch_ui::load_palette_from(&t.dir)));
+                    true
+                }
+            }
+        };
+        let titles = if theme.is_some() {
+            hypr::titles_on_output("STREAM", "omarchy.patch").unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let stream = self.stream_palette.borrow();
+        let mut on_stream = self.on_stream.borrow_mut();
+        for (id, w) in self.windows.borrow().iter() {
+            let now = stream.is_some() && titles.contains(&self.title(id));
+            if now == on_stream.contains(id) && !(now && fresh) {
+                continue;
+            }
+            match stream.as_ref() {
+                Some((_, p)) if now => {
+                    w.apply_theme(p);
+                    on_stream.insert(id.clone());
+                }
+                _ => {
+                    w.apply_theme(&self.palette.borrow());
+                    on_stream.remove(id);
+                }
+            }
+        }
+        let open: std::collections::HashSet<_> = self.windows.borrow().iter().map(|(id, _)| id.clone()).collect();
+        on_stream.retain(|id| open.contains(id));
     }
 
     /// Zoom a Unit's windows a step in or out, or back to 100 % (`step` 0).

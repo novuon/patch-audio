@@ -42,6 +42,7 @@ component Row inherits HorizontalLayout {
 component CodeEditor inherits Rectangle {
     background: Theme.bg-deep;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: input.has-focus ? Theme.accent.with-alpha(0.5) : Theme.border;
     clip: true;
     forward-focus: input;

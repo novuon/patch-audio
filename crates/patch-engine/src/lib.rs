@@ -20,6 +20,7 @@
 //! peak and the spectrum run on the [`analysis`] thread from the program ring.
 
 mod overlap;
+mod ahead;
 pub mod analysis;
 pub mod aux_fx;
 pub mod automix;
@@ -186,7 +187,19 @@ pub struct MeterBlock {
     /// Each bus as it leaves: AUX after its master, FX after its return
     /// fader (peak per side).
     pub bus_peak: [[f32; 2]; BUSES],
+    /// The decks' EQ as this cycle left it (a timed change mid-glide
+    /// included), for the levels read ahead (`ahead`).
+    pub deck_eq: [eq::Settings; MAX_DECKS],
+    /// What the levels read ahead cannot follow: bit d, deck d's channel
+    /// (a plugin, a LINE input); [`BOOTH_LIVE`], something after the deck
+    /// faders (Beat FX, the stem bridge); [`PROGRAM_LIVE`], something in
+    /// the program that is not the decks, or a processor on it.
+    pub live_only: u32,
 }
+
+/// See [`MeterBlock::live_only`].
+pub const BOOTH_LIVE: u32 = 1 << 8;
+pub const PROGRAM_LIVE: u32 = 1 << 9;
 
 impl Default for MeterBlock {
     fn default() -> Self {
@@ -202,6 +215,8 @@ impl Default for MeterBlock {
             dj_peak: [0.0; 2],
             dj_abs: [0.0; 2],
             bus_peak: [[0.0; 2]; BUSES],
+            deck_eq: [eq::Settings::default(); MAX_DECKS],
+            live_only: 0,
         }
     }
 }
@@ -239,8 +254,11 @@ pub struct Params {
     pub names: Vec<String>,
     /// Fixed channel classification for real-time solo checks.
     mic_channels: [bool; MAX_CHANNELS],
-    /// Fader gain per channel, linear.
+    /// Fader gain per channel, linear: what the callback applies (ducking in
+    /// it; [`Params::gain_of`] is the fader alone).
     pub gain: [AtomicU32; MAX_CHANNELS],
+    /// Control side only; the callback never reads it.
+    duck: Duck,
     channel_epoch: [AtomicU32; MAX_CHANNELS],
     /// Native playback lanes (`stream-N`), precomputed for the callback.
     stream_channels: [bool; MAX_CHANNELS],
@@ -285,14 +303,15 @@ pub struct Params {
     pub reverb_size: AtomicU32,
     pub delay_ms: AtomicU32,
     pub delay_feedback: AtomicU32,
-    pub master: AtomicU32,
+    /// Temporary crossfade between engine processes. Program mix is always unity.
+    handover_gain: AtomicU32,
     /// The DJ Booth as one channel on the main mix: its fader (linear) and
     /// mute, on every deck channel at once (a VCA: no extra pass).
     pub dj_gain: AtomicU32,
     pub dj_mute: AtomicBool,
     /// Solo the Booth as one strip. Deck channels follow this, not `solo`.
     pub dj_solo: AtomicBool,
-    /// The Patch mix's mute (its fader is `master`).
+    /// The Patch mix's mute, independent of engine handover.
     pub master_mute: AtomicBool,
     /// The system volume (the `patch` sink's, set from the bar and media
     /// keys when Patch is the system's audio), linear per side, and its
@@ -557,7 +576,9 @@ impl Params {
     }
 
     pub fn set_dj_group(&self, linear: f32, mute: bool) {
-        store(&self.dj_gain, fader_floor(linear).clamp(0.0, 4.0));
+        let mut duck = self.duck.state.lock().unwrap();
+        duck.dj_fader = fader_floor(linear).clamp(0.0, 4.0);
+        store(&self.dj_gain, duck.dj_fader * duck.level);
         self.dj_mute.store(mute, Ordering::Relaxed);
     }
 
@@ -655,6 +676,7 @@ impl Params {
                     1.0f32.to_bits()
                 })
             }),
+            duck: Duck::default(),
             timed: std::array::from_fn(|_| TimedWrite::default()),
             mute: std::array::from_fn(|_| AtomicBool::new(false)),
             solo: AtomicU64::new(0),
@@ -674,7 +696,7 @@ impl Params {
             reverb_size: AtomicU32::new(0.5f32.to_bits()),
             delay_ms: AtomicU32::new(375.0f32.to_bits()),
             delay_feedback: AtomicU32::new(0.35f32.to_bits()),
-            master: AtomicU32::new(1.0f32.to_bits()),
+            handover_gain: AtomicU32::new(1.0f32.to_bits()),
             dj_gain: AtomicU32::new(1.0f32.to_bits()),
             dj_mute: AtomicBool::new(false),
             dj_solo: AtomicBool::new(false),
@@ -964,7 +986,43 @@ impl Params {
     }
 
     pub fn set_gain(&self, ch: usize, linear: f32) {
-        store(&self.gain[ch], linear.clamp(0.0, 4.0));
+        let linear = linear.clamp(0.0, 4.0);
+        if !self.ducks(ch) {
+            store(&self.gain[ch], linear);
+            return;
+        }
+        let mut duck = self.duck.state.lock().unwrap();
+        duck.faders[ch] = linear;
+        store(&self.gain[ch], linear * duck.level);
+    }
+
+    /// Whether ducking turns this channel's own gain down. The microphones
+    /// stay; the decks go down together, on the Booth's fader.
+    fn ducks(&self, ch: usize) -> bool {
+        !self.mic_channels[ch] && self.deck_of[ch].is_none()
+    }
+
+    /// Everything but the microphones at `level` of its faders (1: all the
+    /// way up). Faders moved meanwhile keep their place under it.
+    pub fn set_duck(&self, level: f32) {
+        let mut duck = self.duck.state.lock().unwrap();
+        if duck.level == level {
+            return;
+        }
+        duck.level = level;
+        for ch in (0..self.channels()).filter(|ch| self.ducks(*ch)) {
+            store(&self.gain[ch], duck.faders[ch] * level);
+        }
+        store(&self.dj_gain, duck.dj_fader * level);
+    }
+
+    /// The microphone ducking listens to: kept open even out of the mix.
+    pub fn listen_to(&self, mic: Option<usize>) {
+        self.duck.mic.store(mic.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+
+    pub fn listening_to(&self, ch: usize) -> bool {
+        self.duck.mic.load(Ordering::Relaxed) == ch
     }
 
     /// Callback cycles since this lane's owner last carried a signal
@@ -1091,8 +1149,8 @@ impl Params {
         store(&self.pan[ch], pan.clamp(-1.0, 1.0));
     }
 
-    pub fn set_master(&self, linear: f32) {
-        store(&self.master, fader_floor(linear).clamp(0.0, 4.0));
+    fn set_handover_gain(&self, linear: f32) {
+        store(&self.handover_gain, linear.clamp(0.0, 1.0));
     }
 
     pub fn set_eq(&self, ch: usize, s: eq::Settings) {
@@ -1141,8 +1199,13 @@ impl Params {
         (load(&self.cue_mix), load(&self.cue_level))
     }
 
+    /// The channel's fader, linear (ducking not in it).
     pub fn gain_of(&self, ch: usize) -> f32 {
-        load(&self.gain[ch])
+        if self.ducks(ch) {
+            self.duck.state.lock().unwrap().faders[ch]
+        } else {
+            load(&self.gain[ch])
+        }
     }
 
     /// A send's level, linear (0 = off); `slot` is a channel or `DJ_SEND`.
@@ -1192,16 +1255,12 @@ impl Params {
         self.mute[ch].load(Ordering::Relaxed)
     }
 
-    pub fn master(&self) -> f32 {
-        load(&self.master)
-    }
-
     /// The master as it acts: 0 while the Patch mix is muted.
     fn master_gain(&self) -> f32 {
         if self.master_mute.load(Ordering::Relaxed) {
             0.0
         } else {
-            load(&self.master)
+            load(&self.handover_gain)
         }
     }
 
@@ -1750,7 +1809,8 @@ impl Rt {
                         let g = load(&p.gain[c]);
                         let now = glides[k].at(t, stored(&e, g)).unwrap_or(stored(&e, g));
                         match k {
-                            0 => p.set_gain(c, d.value),
+                            // The deck's gain itself: no lock here.
+                            0 => store(&p.gain[c], d.value.clamp(0.0, 4.0)),
                             1 => e.low = d.value,
                             2 => e.mid = d.value,
                             3 => e.high = d.value,
@@ -2116,6 +2176,17 @@ impl Rt {
                     block.ch_gain[c][side] = block.ch_gain[c][side].max(g);
                 }
             }
+            if let Some(d) = p.deck_of[c].filter(|d| *d < MAX_DECKS) {
+                block.deck_eq[d] = if n_segs == 0 { eqs } else { self.pieces[n_segs - 1].2 };
+                let ports = ins.get(c * 2).copied().flatten().is_some()
+                    || ins.get(c * 2 + 1).copied().flatten().is_some();
+                if plugged.is_some() || (!native && ports) {
+                    block.live_only |= 1 << d | BOOTH_LIVE;
+                }
+                if fx_on {
+                    block.live_only |= BOOTH_LIVE;
+                }
+            }
             self.trim_now[c] = trim_to;
             self.send_now[c] = std::array::from_fn(|b| p.send_target(c, b));
             self.current[c] = if n_segs == 0 {
@@ -2245,6 +2316,7 @@ impl Rt {
                     fx::Beat::free(clock.rate.max(1))
                 };
                 if route_on || self.bridge_fx.as_ref().is_some_and(|fx| fx.active(&settings)) {
+                    block.live_only |= BOOTH_LIVE;
                     if let Some(fx) = self.bridge_fx.as_mut() {
                         self.bridge_dirty = self.bridge_dirty.max(frames);
                         fx.process(
@@ -2328,6 +2400,10 @@ impl Rt {
             self.booth_now = target;
             block.dj_peak = [peak(gl), peak(gr)];
             block.dj_abs = [mean_abs(gl), mean_abs(gr)];
+            // All that is in the program before the decks is not theirs.
+            if peak(out_l).max(peak(out_r)) > 1e-4 {
+                block.live_only |= PROGRAM_LIVE;
+            }
             mix(out_l, gl, 1.0, 0.0);
             mix(out_r, gr, 1.0, 0.0);
         }
@@ -2388,6 +2464,9 @@ impl Rt {
             }
             block.bus_peak[b] = [peak(l), peak(r)];
             if b >= 2 {
+                if block.bus_peak[b][0].max(block.bus_peak[b][1]) > 1e-4 {
+                    block.live_only |= PROGRAM_LIVE;
+                }
                 mix(out_l, l, 1.0, 0.0);
                 mix(out_r, r, 1.0, 0.0);
             }
@@ -2466,6 +2545,12 @@ impl Rt {
         gain_line(out_l, g0, dg);
         gain_line(out_r, g0, dg);
         self.tune_gain = gain_target;
+        if self.tune_active_count > 0
+            || gain_target != 1.0
+            || self.plugins.as_ref().is_some_and(|b| b.engaged_at(0))
+        {
+            block.live_only |= PROGRAM_LIVE;
+        }
         if p.tune_protection.load(Ordering::Relaxed) {
             let ceiling = f32::from_bits(p.tune_ceiling.load(Ordering::Relaxed));
             let rate = clock.rate.max(1);
@@ -2474,11 +2559,8 @@ impl Rt {
             }
             self.tune_guard[0].process(out_l, out_r);
         }
-        // The Patch Mix's fader: one scalar on the summed mix, here and not in
-        // every channel's gain. A channel's meter (the DJ Booth's level, the
-        // decks' in the crossfader) is taken from the channel, so the main
-        // fader no longer moves it; the sound is the same either way, since
-        // the master is a scalar. Ramped, and skipped while it is unity.
+        // Ramp mute and engine handover on the sum. In normal playback
+        // Program mix is unity and this pass is skipped.
         {
             let to = p.master_gain();
             let from = self.master_now.unwrap_or(to);
@@ -2703,6 +2785,29 @@ pub fn now_ns() -> u64 {
 
 /// A fader at the bottom of its travel (−60 dB, Patch's fader law) is off:
 /// at −60 dB the Booth Out at zero still played, faintly.
+/// Ducking's state, for the threads that set gains: the faders as they were
+/// set, and how much of them is let through.
+struct Duck {
+    state: std::sync::Mutex<DuckState>,
+    /// The channel it listens to (usize::MAX: none).
+    mic: std::sync::atomic::AtomicUsize,
+}
+
+struct DuckState {
+    level: f32,
+    faders: [f32; MAX_CHANNELS],
+    dj_fader: f32,
+}
+
+impl Default for Duck {
+    fn default() -> Self {
+        Duck {
+            state: std::sync::Mutex::new(DuckState { level: 1.0, faders: [1.0; MAX_CHANNELS], dj_fader: 1.0 }),
+            mic: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+}
+
 fn fader_floor(linear: f32) -> f32 {
     if linear <= 0.001_001 { 0.0 } else { linear }
 }

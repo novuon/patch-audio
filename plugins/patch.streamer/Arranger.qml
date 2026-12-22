@@ -22,7 +22,6 @@ Item {
   readonly property string windowTitle: "STREAM arranger"
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string configDir: (Quickshell.env("XDG_CONFIG_HOME") || (arr.homeDir + "/.config")) + "/omarchy-stream-preview"
-  readonly property string cacheDir: Quickshell.env("XDG_CACHE_HOME") || (arr.homeDir + "/.cache")
 
   readonly property int minW: 160
   readonly property int minH: 100
@@ -319,7 +318,7 @@ Item {
     return r
   }
 
-  // ---- Opacity (kept per window title, as before) ---------------------------
+  // ---- Opacity (kept per window title, as before; applied on STREAM only) ---
 
   property var opacityByTitle: ({})
 
@@ -349,10 +348,10 @@ Item {
     for (const k in arr.opacityByTitle) next[k] = arr.opacityByTitle[k]
     next[w.title] = p
     arr.opacityByTitle = next
-    const win = "\"address:" + w.address + "\""
-    const value = "\"" + (p / 100).toFixed(2) + "\""
-    for (const prop of ["opacity", "opacity_inactive", "opacity_fullscreen"])
-      Hyprland.dispatch("hl.dsp.window.set_prop({ prop = \"" + prop + "\", value = " + value + ", window = " + win + " })")
+    // The bar widget turns this into a rule for windows of that title on
+    // STREAM: it holds whenever such a window is on STREAM (sent back, opened
+    // by a layout), and the window is opaque on the desktop.
+    if (arr.panel) arr.panel.applyOpacity(next)
     opacitySave.restart()
   }
 
@@ -367,50 +366,29 @@ Item {
 
   Process { id: saveConfig }
 
-  // ---- Background rotator (the stream-bg user service) ----------------------
+  // ---- STREAM's look ---------------------------------------------------------
+  // Its theme and background live in the bar widget (arr.panel), which draws
+  // the background and tells Patch the theme; these are the controls.
 
-  property bool bgActive: false
-  property string bgName: ""
-
-  Process {
-    id: bgCheck
-    command: ["systemctl", "--user", "is-active", "--quiet", "stream-bg"]
-    onExited: function(code) { arr.bgActive = code === 0 }
+  function themeLabel(name) {
+    return String(name).split(/[-_]/).filter(w => w !== "").map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(" ")
   }
 
-  FileView {
-    id: bgState
-    path: arr.cacheDir + "/omarchy-stream-bg-state.json"
-    watchChanges: arr.shown
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: {
-      try { arr.bgName = String(JSON.parse(bgState.text()).name || "").slice(0, 80) } catch (e) { arr.bgName = "" }
-    }
+  readonly property var themeOptions: {
+    const p = arr.panel
+    if (!p) return []
+    const same = p.desktopTheme !== "" ? strings.t("look.theme.desktopNamed").replace("{theme}", arr.themeLabel(p.desktopTheme))
+                                       : strings.t("look.theme.desktop")
+    return [{ value: "", label: same }].concat(p.themeNames.map(n => ({ value: n, label: arr.themeLabel(n) })))
   }
 
-  Timer {
-    interval: 3000
-    running: arr.shown
-    repeat: true
-    triggeredOnStart: true
-    onTriggered: if (!bgCheck.running) bgCheck.running = true
-  }
-
-  Timer { id: bgSoon; interval: 400; onTriggered: if (!bgCheck.running) bgCheck.running = true }
-
-  function toggleBackground() {
-    if (arr.bgActive)
-      Quickshell.execDetached(["systemctl", "--user", "stop", "stream-bg"])
-    else
-      Quickshell.execDetached(["systemd-run", "--user", "--collect", "--unit=stream-bg", arr.homeDir + "/.local/bin/omarchy-stream-bg"])
-    bgSoon.restart()
-  }
-
-  function signalBackground(sig) {
-    Quickshell.execDetached(["systemctl", "--user", "kill", "--signal=" + sig, "stream-bg"])
-    bgSoon.restart()
-  }
+  readonly property var secondsOptions: [
+    { value: "0", label: strings.t("look.bg.still") },
+    { value: "60", label: strings.t("look.bg.every1") },
+    { value: "180", label: strings.t("look.bg.every3") },
+    { value: "600", label: strings.t("look.bg.every10") },
+    { value: "1800", label: strings.t("look.bg.every30") }
+  ]
 
   // ---- The window ------------------------------------------------------------
 
@@ -951,6 +929,37 @@ Item {
               }
             }
 
+            Item {
+              width: parent.width
+              height: Math.max(barsLabel.implicitHeight, barsToggle.implicitHeight)
+              Column {
+                id: barsLabel
+                anchors.left: parent.left
+                anchors.right: barsToggle.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("bars.toggle")
+                  color: arr.fg
+                  font.family: arr.ff
+                  font.pixelSize: Style.font.body
+                }
+                Caption { width: parent.width; text: strings.t("bars.caption") }
+              }
+              OnOff {
+                foreground: arr.fg
+                background: arr.bg
+                id: barsToggle
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                checked: arr.panel !== null && arr.panel.floatingTitleBars
+                interactive: arr.panel !== null && arr.panel.settingsLoaded
+                onToggled: arr.panel.setFloatingTitleBars(!arr.panel.floatingTitleBars)
+              }
+            }
+
             // The selected window.
             PanelSectionHeader { text: strings.t("arranger.section.window"); foreground: arr.fg }
 
@@ -1115,8 +1124,19 @@ Item {
               }
             }
 
-            // Background rotator.
-            PanelSectionHeader { text: strings.t("arranger.section.background"); foreground: arr.fg }
+            // STREAM's own theme and background.
+            PanelSectionHeader { text: strings.t("look.section"); foreground: arr.fg }
+
+            Dropdown {
+              width: parent.width
+              label: strings.t("look.theme")
+              value: arr.panel ? arr.panel.streamTheme : ""
+              options: arr.themeOptions
+              foreground: arr.fg
+              fontFamily: arr.ff
+              onChanged: function(v) { arr.panel.setStreamTheme(v) }
+            }
+            Caption { width: parent.width; text: strings.t("look.theme.caption") }
 
             Item {
               width: parent.width
@@ -1130,14 +1150,17 @@ Item {
                 spacing: Style.space(2)
                 Text {
                   textFormat: Text.PlainText
-                  text: strings.t("arranger.bg.toggle")
+                  text: strings.t("look.bg.toggle")
                   color: arr.fg
                   font.family: arr.ff
                   font.pixelSize: Style.font.body
                 }
                 Caption {
                   width: parent.width
-                  text: arr.bgActive ? (arr.bgName !== "" ? arr.bgName : strings.t("arranger.bg.on")) : strings.t("arranger.bg.off")
+                  text: !(arr.panel && arr.panel.bgOn) ? strings.t("look.bg.caption")
+                    : arr.panel.bgPictures.length === 0 ? strings.t("look.bg.none")
+                    : arr.panel.bgPictures.length === 1 ? strings.t("look.bg.one")
+                    : strings.t("look.bg.count").replace("{n}", arr.panel.bgPictures.length)
                 }
               }
               OnOff {
@@ -1146,16 +1169,57 @@ Item {
                 id: bgToggle
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                checked: arr.bgActive
-                onToggled: arr.toggleBackground()
+                checked: arr.panel !== null && arr.panel.bgOn
+                interactive: arr.panel !== null && arr.panel.settingsLoaded
+                onToggled: arr.panel.setBackground(!arr.panel.bgOn)
               }
             }
 
+            Dropdown {
+              visible: arr.panel !== null && arr.panel.bgOn
+              width: parent.width
+              label: strings.t("look.bg.source")
+              value: arr.panel ? arr.panel.bgSource : "theme"
+              options: [
+                { value: "theme", label: strings.t("look.bg.fromTheme").replace("{theme}", arr.panel ? arr.themeLabel(arr.panel.lookTheme) : "") },
+                { value: "path", label: strings.t("look.bg.fromPath") }
+              ]
+              foreground: arr.fg
+              fontFamily: arr.ff
+              onChanged: function(v) { arr.panel.setBackgroundSource(v) }
+            }
+
+            Column {
+              visible: arr.panel !== null && arr.panel.bgOn && arr.panel.bgSource === "path"
+              width: parent.width
+              spacing: Style.space(4)
+              Caption { text: strings.t("look.bg.path") }
+              TextField {
+                width: parent.width
+                text: arr.panel ? arr.panel.bgPath : ""
+                placeholderText: "~/Pictures/stream"
+                foreground: arr.fg
+                Accessible.name: strings.t("look.bg.path")
+                onEditingFinished: arr.panel.setBackgroundSource("path", text)
+              }
+            }
+
+            Dropdown {
+              visible: arr.panel !== null && arr.panel.bgOn && arr.panel.bgPictures.length > 1
+              width: parent.width
+              label: strings.t("look.bg.seconds")
+              value: arr.panel ? String(arr.panel.bgSeconds) : "180"
+              options: arr.secondsOptions
+              foreground: arr.fg
+              fontFamily: arr.ff
+              onChanged: function(v) { arr.panel.setBackgroundSeconds(parseInt(v)) }
+            }
+
             Row {
-              visible: arr.bgActive
+              visible: arr.panel !== null && arr.panel.bgOn && arr.panel.bgPictures.length > 1
               spacing: Style.space(6)
-              SideButton { width: (sideColumn.width - Style.space(6)) / 2; text: strings.t("arranger.bg.prev"); onClicked: arr.signalBackground("USR2") }
-              SideButton { width: (sideColumn.width - Style.space(6)) / 2; text: strings.t("arranger.bg.next"); onClicked: arr.signalBackground("USR1") }
+              SideButton { width: (sideColumn.width - Style.space(6)) / 2; text: strings.t("look.bg.prev"); onClicked: arr.panel.previousBackground() }
+              SideButton { width: (sideColumn.width - Style.space(6)) / 2; text: strings.t("look.bg.next"); onClicked: arr.panel.nextBackground() }
             }
           }
         }

@@ -3,8 +3,82 @@
 use crate::ui::{PatchWindow,VisualState,VisualLibraryItem,VisualControl};
 use patch_visual::{choreography::{self as show,Entry,Preferences,Rule,Browser,Collection,Sources,Pulse,PaletteMode},generative::Mode,performance::Settings};
 use slint::{ComponentHandle,ModelRc,VecModel};
-use std::{cell::{Cell,RefCell},rc::Rc,path::PathBuf};
+use std::{cell::{Cell,RefCell},rc::Rc,path::PathBuf,time::SystemTime};
 use serde::{Serialize,Deserialize};
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(default)]
+pub struct TokyoControl {
+    pub auto_flight:bool,
+    pub rise:bool,
+    pub season:u8,
+    pub winter:bool,
+    pub inspect:bool,
+    pub beat_count:bool,
+    pub label_size:i32,
+    pub label_opacity:i32,
+    pub offset_ms:i32,
+    pub fullscreen:bool,
+}
+impl Default for TokyoControl {
+    fn default()->Self {
+        Self {auto_flight:false,rise:false,season:0,winter:false,inspect:false,beat_count:true,label_size:70,label_opacity:85,offset_ms:0,fullscreen:false}
+    }
+}
+impl TokyoControl {
+    fn sanitized(mut self)->Self {
+        // Preserve the viewer’s legacy Winter preset on the wire. The UI
+        // treats lighting and snow as independent choices.
+        if self.season==1 { self.winter=true; }
+        self.season=if self.season==2 {2} else {u8::from(self.winter)};
+        self.label_size=self.label_size.clamp(35,100);
+        self.label_opacity=self.label_opacity.clamp(0,100);
+        self.offset_ms=self.offset_ms.clamp(-150,150);
+        self
+    }
+    fn from_window(w:&PatchWindow)->Self {
+        let v=w.global::<VisualState>();
+        Self {
+            auto_flight:v.get_tokyo_auto_flight(),
+            rise:v.get_tokyo_rise(),
+            season:v.get_tokyo_season().clamp(0,2) as u8,
+            winter:v.get_tokyo_winter(),
+            inspect:v.get_tokyo_inspect(),
+            beat_count:v.get_tokyo_beat_count(),
+            label_size:v.get_tokyo_label_size(),
+            label_opacity:v.get_tokyo_label_opacity(),
+            offset_ms:v.get_tokyo_offset_ms(),
+            fullscreen:v.get_tokyo_fullscreen(),
+        }.sanitized()
+    }
+    fn apply(self,w:&PatchWindow) {
+        let v=w.global::<VisualState>();
+        v.set_tokyo_auto_flight(self.auto_flight);
+        v.set_tokyo_rise(self.rise);
+        v.set_tokyo_season(if self.season==2 {2} else {0});
+        v.set_tokyo_winter(self.winter);
+        v.set_tokyo_inspect(self.inspect);
+        v.set_tokyo_beat_count(self.beat_count);
+        v.set_tokyo_label_size(self.label_size);
+        v.set_tokyo_label_opacity(self.label_opacity);
+        v.set_tokyo_offset_ms(self.offset_ms);
+        v.set_tokyo_fullscreen(self.fullscreen);
+    }
+}
+fn tokyo_path()->PathBuf {patch_engine::session::state_dir().join("tokyo-control.json")}
+fn load_tokyo()->(TokyoControl,Option<SystemTime>) {
+    let p=tokyo_path();
+    let mtime=std::fs::metadata(&p).and_then(|m|m.modified()).ok();
+    let mut state=std::fs::read(&p).ok().and_then(|s|serde_json::from_slice::<TokyoControl>(&s).ok()).unwrap_or_default();
+    if mtime.is_none() {
+        #[derive(Deserialize)]
+        struct Labels {size:Option<i32>,opacity:Option<i32>}
+        if let Some(l)=std::fs::read(patch_engine::session::state_dir().join("tokyo-labels.json")).ok().and_then(|s|serde_json::from_slice::<Labels>(&s).ok()) {
+            if let Some(sz)=l.size {state.label_size=sz;}
+            if let Some(op)=l.opacity {state.label_opacity=op;}
+        }
+    }
+    (state.sanitized(),mtime)
+}
 #[derive(Clone,Default,Serialize,Deserialize)]
 #[serde(default)]
 struct Saved {preferences:Preferences,browser:Browser}
@@ -30,6 +104,8 @@ pub struct Control {
     /// Every window showing the controls: the Visualiser's and its own.
     windows:RefCell<Vec<slint::Weak<PatchWindow>>>,
     section:Cell<usize>,target:RefCell<String>,dirty:Cell<bool>,
+    tokyo:Cell<TokyoControl>,tokyo_mtime:Cell<Option<SystemTime>>,
+    tokyo_poll:RefCell<Option<slint::Timer>>,
 }
 impl Default for Control {
     fn default()->Self {
@@ -40,7 +116,8 @@ impl Default for Control {
         });
         let saved=Saved {preferences:saved.preferences.sanitized(),..saved};
         let request=entries.iter().find(|e| e.id==saved.browser.selected).cloned();
-        Self {target:RefCell::new(entries.first().map(|e|e.id.clone()).unwrap_or_default()),entries,saved:RefCell::new(saved),request:RefCell::new(request),profile:RefCell::new(None),active:RefCell::new(None),windows:RefCell::new(Vec::new()),clear_hold:Cell::new(false),pulse:Cell::new(false),section:Cell::new(2),dirty:Cell::new(true)}
+        let (tokyo,tokyo_mtime)=load_tokyo();
+        Self {target:RefCell::new(entries.first().map(|e|e.id.clone()).unwrap_or_default()),entries,saved:RefCell::new(saved),request:RefCell::new(request),profile:RefCell::new(None),active:RefCell::new(None),windows:RefCell::new(Vec::new()),clear_hold:Cell::new(false),pulse:Cell::new(false),section:Cell::new(2),dirty:Cell::new(true),tokyo:Cell::new(tokyo),tokyo_mtime:Cell::new(tokyo_mtime),tokyo_poll:RefCell::new(None)}
     }
 }
 impl Control {
@@ -158,7 +235,44 @@ impl Control {
                 Err(e)=>w.global::<VisualState>().set_settings_note(e.into())
             }}
         });
+        let win=w.as_weak();
+        v.set_tokyo_installed(crate::tokyo_launch::viewer_path().is_some());
+        v.on_tokyo_open(move || {
+            if let Some(w)=win.upgrade() {crate::tokyo_launch::open(&w);}
+        });
+        let c=self.clone();let win=w.as_weak();v.on_tokyo_changed(move || {
+            if let Some(w)=win.upgrade() {
+                let state=TokyoControl::from_window(&w);
+                c.tokyo.set(state);
+                let _=write(&tokyo_path(),&state);
+                c.tokyo_mtime.set(std::fs::metadata(tokyo_path()).and_then(|m|m.modified()).ok());
+                for other in c.windows.borrow().iter().filter_map(|w|w.upgrade()) {
+                    state.apply(&other);
+                }
+            }
+        });
+        self.tokyo.get().apply(w);
+        if self.tokyo_poll.borrow().is_none() {
+            let timer=slint::Timer::default();
+            let c=Rc::downgrade(self);
+            timer.start(slint::TimerMode::Repeated,std::time::Duration::from_millis(250),move || {
+                if let Some(c)=c.upgrade() {c.sync_tokyo();}
+            });
+            *self.tokyo_poll.borrow_mut()=Some(timer);
+        }
         self.refresh_window(w);
+    }
+    fn sync_tokyo(&self) {
+        let mtime=std::fs::metadata(tokyo_path()).and_then(|m|m.modified()).ok();
+        if mtime.is_none() || mtime==self.tokyo_mtime.get() {return;}
+        let (state,mtime)=load_tokyo();
+        self.tokyo_mtime.set(mtime);
+        if state==self.tokyo.get() {return;}
+        self.tokyo.set(state);
+        self.windows.borrow_mut().retain(|w|w.upgrade().is_some());
+        for w in self.windows.borrow().iter().filter_map(|w|w.upgrade()) {
+            state.apply(&w);
+        }
     }
     pub fn refresh(&self) {
         if !self.dirty.replace(false){return;}
@@ -203,5 +317,32 @@ impl Control {
         v.set_material_controls(ModelRc::new(VecModel::from(rules)));
         let mut names:Vec<_>=std::fs::read_dir(profiles()).into_iter().flatten().flatten().filter_map(|e|e.path().file_stem()?.to_str().map(str::to_owned)).collect();names.sort();
         v.set_profile_names(ModelRc::new(VecModel::from(names.into_iter().map(Into::into).collect::<Vec<slint::SharedString>>())));
+    }
+}
+
+#[cfg(test)]
+mod tokyo_weather_tests {
+    use super::TokyoControl;
+
+    #[test]
+    fn beat_counter_defaults_on_and_remembers_off() {
+        let old:TokyoControl=serde_json::from_str(r#"{"inspect":true}"#).unwrap();
+        assert!(old.beat_count);
+        let off=TokyoControl{beat_count:false,..old};
+        let restored:TokyoControl=serde_json::from_value(serde_json::to_value(off).unwrap()).unwrap();
+        assert_eq!(restored.sanitized(),off);
+    }
+
+    #[test]
+    fn winter_round_trips_with_both_lighting_choices() {
+        for (lighting,winter,wire) in [(0,false,0),(0,true,1),(2,false,2),(2,true,2)] {
+            let state=TokyoControl{season:lighting,winter,..Default::default()}.sanitized();
+            assert_eq!(state.season,wire);
+            let restored:TokyoControl=serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+            assert_eq!(restored.sanitized(),state);
+            assert_eq!(restored.winter,winter);
+        }
+        let old:TokyoControl=serde_json::from_str(r#"{"season":1}"#).unwrap();
+        assert!(old.sanitized().winter);
     }
 }

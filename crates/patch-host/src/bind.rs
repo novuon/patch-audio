@@ -1,19 +1,30 @@
-/// Implement [`SurfaceWindow`](crate::SurfaceWindow) for a Unit's generated
-/// window type. Expects the design-system types (`Host`, `Theme`,
+/// Define `$name`, a Unit's generated window as a type of the calling crate,
+/// and implement [`SurfaceWindow`](crate::SurfaceWindow) for it. The wrapper
+/// lets the generated window live in a crate of its own that knows nothing of
+/// the host; it derefs to the generated type. Expects the design-system types (`Host`, `Theme`,
 /// `SurfaceItem`, `UnitItem`, `LayoutItem`, `TileItem`, `KeyHint`,
 /// `SettingItem`, `ProfileItem`) in scope.
 #[macro_export]
 macro_rules! surface_window {
-    ($ty:ty) => {
-        impl $crate::SurfaceWindow for $ty {
+    ($name:ident, $ty:ty) => {
+        pub struct $name($ty);
+
+        impl std::ops::Deref for $name {
+            type Target = $ty;
+            fn deref(&self) -> &$ty {
+                &self.0
+            }
+        }
+
+        impl $crate::SurfaceWindow for $name {
             fn window(&self) -> &$crate::slint::Window {
-                $crate::slint::ComponentHandle::window(self)
+                $crate::slint::ComponentHandle::window(&self.0)
             }
             fn show(&self) -> Result<(), $crate::slint::PlatformError> {
-                $crate::slint::ComponentHandle::show(self)
+                $crate::slint::ComponentHandle::show(&self.0)
             }
             fn hide(&self) -> Result<(), $crate::slint::PlatformError> {
-                $crate::slint::ComponentHandle::hide(self)
+                $crate::slint::ComponentHandle::hide(&self.0)
             }
             fn apply_theme(&self, palette: &$crate::patch_ui::Palette) {
                 $crate::patch_ui::apply_theme!(self, palette);
@@ -23,6 +34,7 @@ macro_rules! surface_window {
                 let t = self.global::<Theme>();
                 t.set_patch_style(style.patch_style());
                 t.set_pro(style.pro());
+                t.set_blueprint(style.blueprint());
             }
             fn apply_host(&self, h: &$crate::HostState) {
                 use $crate::slint::{ComponentHandle as _, ModelRc, VecModel};

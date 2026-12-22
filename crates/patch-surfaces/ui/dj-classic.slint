@@ -20,6 +20,7 @@ component DeckBadge inherits Rectangle {
     height: self.width;
     background: lit ? Theme.accent : Theme.bg-deep;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: lit ? Theme.accent : Theme.border-strong;
     Text {
         text: root.letter;
@@ -69,6 +70,7 @@ component TapeRuler inherits Rectangle {
         height: root.tape-h;
         background: Theme.bg-deeper;
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: Theme.border;
     }
     // played
@@ -86,7 +88,7 @@ component TapeRuler inherits Rectangle {
         y: 2px;
         width: root.width;
         height: root.tape-h - 4px;
-        source: root.wave-rest;
+        source: DjState.wave(root.wave-rest, Math.round(root.width / 1phx), Math.round((root.tape-h - 4px) / 1phx));
         image-fit: fill;
         image-rendering: pixelated;
     }
@@ -101,7 +103,7 @@ component TapeRuler inherits Rectangle {
             y: 2px;
             width: root.width;
             height: root.tape-h - 4px;
-            source: root.wave-played;
+            source: DjState.wave(root.wave-played, Math.round(root.width / 1phx), Math.round((root.tape-h - 4px) / 1phx));
             image-fit: fill;
             image-rendering: pixelated;
         }
@@ -114,6 +116,7 @@ component TapeRuler inherits Rectangle {
         height: root.tape-h;
         background: root.loop-on ? Theme.accent.with-alpha(0.25) : Theme.accent.with-alpha(0.08);
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: Theme.accent;
     }
     // hot cues: numbered flags
@@ -182,6 +185,7 @@ component TapeRuler inherits Rectangle {
                 width: parent.box;
                 height: parent.box;
                 border-width: 1px;
+                border-radius: Theme.r-bp;
                 border-color: Theme.accent;
                 Text { text: p.rank; color: Theme.accent; font-family: Theme.font; font-size: Theme.fs-tiny * 0.85; horizontal-alignment: center; vertical-alignment: center; }
             }
@@ -309,6 +313,7 @@ component MissionTape inherits Rectangle {
         y: (root.base - 4 * root.rise * root.playhead * (1 - root.playhead)) * 1px - 4px;
         width: 8px; height: 8px; transform-rotation: 45deg;
         border-width: 2px; border-color: Theme.accent; background: root.hud-bg;
+        border-radius: Theme.r-bp;
     }
     if root.events.length == 0: Text { x: Theme.s2; y: root.mini ? 0px : 15px; text: "Auto Mix · awaiting next plan"; color: root.hud-muted; font-family: Theme.font; font-size: Theme.fs-tiny; }
 
@@ -384,6 +389,7 @@ component TempoFader inherits Rectangle {
         y: root.track-y + root.track-h * (0.5 - clamp(root.value, -1, 1) / 2) - root.cap-h / 2;
         background: ta.pressed ? Theme.accent : Theme.raised;
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: ta.pressed || root.value != 0 ? Theme.accent : Theme.text-dim;
         Rectangle { width: parent.width - 8px; height: 1px; background: ta.pressed ? Theme.bg : Theme.text; }
     }
@@ -654,12 +660,17 @@ export component DeckClassic inherits Rectangle {
                     // waveform up to its cap before anything else grows.
                     vertical-stretch: 100;
                     clip: true;
+                    property <int> strip-px: Math.round(self.width / 2phx) * 4;
+                    init => { DjState.scope-px = self.strip-px; DjState.scope-sized(); }
+                    changed strip-px => { DjState.scope-px = self.strip-px; DjState.scope-sized(); }
                     Image {
                         source: DjState.scope(root.deck);
                         image-fit: fill;
-                        width: parent.width * 2;
+                        // Blueprint: the picture's own size, so its strokes
+                        // stay even.
+                        width: Theme.blueprint ? parent.strip-px * 1phx : parent.width * 2;
                         height: parent.height;
-                        x: -parent.width / 2 + (DjState.shift(root.deck)) * parent.width * 2;
+                        x: (parent.width - self.width) / 2 + (DjState.shift(root.deck)) * self.width;
                         // Not quite 1: the renderer snaps an unscaled image
                         // to whole pixels, so the strip moved 3, 4, 4, 3 …
                         // pixels a frame (a fine stutter). Scaled, it is
@@ -720,6 +731,7 @@ export component DeckClassic inherits Rectangle {
                         height: style-label.preferred-height + Theme.s1;
                         background: style-touch.has-hover ? Theme.bg : transparent;
                         border-width: 1px;
+                        border-radius: Theme.r-bp;
                         border-color: style-touch.has-hover ? Theme.border-strong : Theme.border;
                         style-label := Text { x: Theme.s2; y: (parent.height - self.height) / 2; text: DjState.scope-style; color: style-touch.has-hover ? Theme.text-bright : Theme.text-faint; font-family: Theme.font; font-size: Theme.fs-tiny; }
                         style-touch := TouchArea { mouse-cursor: pointer; clicked => { DjState.scope-style-next(); } }
@@ -789,6 +801,7 @@ export component DeckClassic inherits Rectangle {
                     height: Theme.row-h;
                     background: Theme.bg-deeper;
                     border-width: 1px;
+                    border-radius: Theme.r-bp;
                     border-color: Theme.border;
                     Label { text: "live stream · plays in real time, no cue or seek"; tone: "faint"; small: true; }
                 }
@@ -1140,6 +1153,7 @@ component BeatFx inherits VerticalLayout {
         Rectangle {
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border-strong;
             VerticalLayout {
                 padding: Theme.s3;
@@ -1175,7 +1189,7 @@ component FaderTrack inherits Rectangle {
     property <length> cap-h: 26px;
     property <length> travel: self.height - cap-h;
     // groove
-    Rectangle { x: (parent.width - 4px) / 2; width: 4px; background: Theme.bg-deeper; border-width: 1px; border-color: Theme.border; }
+    Rectangle { x: (parent.width - 4px) / 2; width: 4px; background: Theme.bg-deeper; border-width: 1px; border-color: Theme.blueprint ? Theme.ink : Theme.border; border-radius: Theme.blueprint ? 2px : 0px; }
     // unity mark
     Rectangle { x: 0; y: root.cap-h / 2 + root.travel * (1 - 60 / 66); width: 6px; height: 1px; background: Theme.text-faint; }
     Rectangle { x: parent.width - 6px; y: root.cap-h / 2 + root.travel * (1 - 60 / 66); width: 6px; height: 1px; background: Theme.text-faint; }
@@ -1184,10 +1198,18 @@ component FaderTrack inherits Rectangle {
         y: root.travel * (1 - clamp(root.value, 0, 1));
         animate y { duration: ta.pressed ? 0ms : 90ms; easing: ease-out; }
         height: root.cap-h;
-        // Grip: two solid bars either side of the centre.
+        // Grip: two solid bars either side of the centre. Blueprint: an
+        // outlined cap on the ground with a centre line.
         property <color> grip: ta.pressed ? Theme.accent : ta.has-hover ? Theme.text-bright : Theme.text;
-        Rectangle { y: (parent.height - 18px) / 2; height: 8px; background: parent.grip; }
-        Rectangle { y: (parent.height + 2px) / 2; height: 8px; background: parent.grip; }
+        if !Theme.blueprint: Rectangle { y: (parent.height - 18px) / 2; height: 8px; background: parent.grip; }
+        if !Theme.blueprint: Rectangle { y: (parent.height + 2px) / 2; height: 8px; background: parent.grip; }
+        if Theme.blueprint: Rectangle {
+            x: 4px; width: parent.width - 8px;
+            background: ta.pressed ? Theme.selection : Theme.bg;
+            border-width: 1px; border-radius: 4px;
+            border-color: ta.pressed ? Theme.accent : Theme.ink;
+            Rectangle { x: 4px; width: parent.width - 8px; height: 1px; background: ta.pressed ? Theme.accent : Theme.ink; }
+        }
     }
     ta := TouchArea {
         mouse-cursor: ns-resize;
@@ -1215,6 +1237,7 @@ component PhaseLane inherits HorizontalLayout {
             height: parent.height;
             background: i == parent.beat ? (i == 0 ? Theme.accent : Theme.text-dim) : Theme.bg-deeper;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border;
         }
         if root.phase >= 0: Rectangle {
@@ -1349,6 +1372,7 @@ component LawView inherits Rectangle {
     in property <float> pos;
     background: Theme.bg-deep;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: Theme.border;
     // The plot is inset so the A and B labels sit clear of the curves.
     property <length> inset: Theme.s5;
@@ -1389,6 +1413,7 @@ component XFader inherits Rectangle {
         height: root.light ? 2px : 6px;
         background: root.light ? Theme.border-strong : Theme.bg-deeper;
         border-width: root.light ? 0 : 1px;
+        border-radius: Theme.r-bp;
         border-color: Theme.border;
     }
     // centre detent
@@ -1399,8 +1424,12 @@ component XFader inherits Rectangle {
         // A jump slides, quick enough that a tease's stabs still read.
         animate x { duration: ta.pressed ? 0ms : 60ms; easing: ease-out; }
         width: root.cap-w;
-        background: ta.pressed ? Theme.accent : ta.has-hover ? Theme.text-bright : Theme.text;
-        Rectangle { x: (parent.width - 2px) / 2; width: 2px; y: 5px; height: parent.height - 10px; background: Theme.bg-deeper; }
+        // Blueprint: an outlined cap, the accent's edge while held.
+        background: Theme.blueprint ? (ta.pressed ? Theme.selection : Theme.bg) : ta.pressed ? Theme.accent : ta.has-hover ? Theme.text-bright : Theme.text;
+        border-width: Theme.blueprint ? 1px : 0px;
+        border-radius: Theme.blueprint ? 4px : 0px;
+        border-color: ta.pressed ? Theme.accent : Theme.ink;
+        Rectangle { x: (parent.width - (Theme.blueprint ? 1px : 2px)) / 2; width: Theme.blueprint ? 1px : 2px; y: 5px; height: parent.height - 10px; background: Theme.blueprint ? Theme.ink : Theme.bg-deeper; }
     }
     ta := TouchArea {
         mouse-cursor: ew-resize;
@@ -1454,7 +1483,31 @@ component LedMeter inherits Rectangle {
     // (unlit, lit), the lit one clipped to the level, and the held peak as
     // one bright segment. A few items a meter, not one bound rectangle a segment
     // (those cost the shared UI thread most of a core).
-    property <bool> imaged: !MeterStyle.led && !MeterStyle.banded && root.vertical;
+    property <bool> imaged: !Theme.blueprint && !MeterStyle.led && !MeterStyle.banded && root.vertical;
+    // Blueprint: no LED ladder. An outlined slot, the level in ink, the
+    // held peak as an accent line (the shared Meter's look).
+    if Theme.blueprint: Rectangle {
+        width: root.width;
+        height: root.height;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: Math.min(root.width, root.height) / 2;
+        clip: true;
+        Rectangle {
+            x: 0px;
+            y: root.vertical ? root.height * (1 - Math.clamp(root.value, 0, 1)) : 0px;
+            width: root.vertical ? root.width : root.width * Math.clamp(root.value, 0, 1);
+            height: root.vertical ? root.height * Math.clamp(root.value, 0, 1) : root.height;
+            background: root.value > root.hot ? Theme.accent : Theme.ink.with-alpha(0.55);
+        }
+        if root.peak > 0.02: Rectangle {
+            x: root.vertical ? 0px : root.width * Math.clamp(root.peak, 0, 1) - 1px;
+            y: root.vertical ? root.height * (1 - Math.clamp(root.peak, 0, 1)) : 0px;
+            width: root.vertical ? root.width : 2px;
+            height: root.vertical ? 2px : root.height;
+            background: Theme.accent;
+        }
+    }
     property <int> lit-n: Math.max(0, Math.min(root.n, Math.floor(root.value * root.n + 0.5)));
     property <int> wp: Math.max(1, Math.round(root.width / 1phx));
     property <int> hp: Math.max(1, Math.floor(root.height / 1phx));
@@ -1488,7 +1541,7 @@ component LedMeter inherits Rectangle {
         height: root.seg - root.gap;
         background: Theme.text-bright;
     }
-    if !root.imaged: Rectangle {
+    if !root.imaged && !Theme.blueprint: Rectangle {
       width: root.width;
       height: root.height;
       for i in root.n: Rectangle {
@@ -1541,11 +1594,17 @@ component Strip inherits VerticalLayout {
     Knob { height: root.knob-h; size: root.knob; label: "MID"; value: root.k.mid; readout: root.k.mid-text; moved(v) => { DjState.set-eq(root.deck, "mid", v); } }
     Knob { height: root.knob-h; size: root.knob; label: "LOW"; value: root.k.low; readout: root.k.low-text; moved(v) => { DjState.set-eq(root.deck, "low", v); } }
     Knob { height: root.knob-h; size: root.knob; label: "FILTER"; filter: true; value: root.k.filter; readout: root.k.filter-text; moved(v) => { DjState.set-deck-filter(root.deck, v); } }
-    // CUE (PFL) right above the fader, where the hand is.
-    Button {
-        text: "CUE";
-        lit: DjState.pfl(root.deck);
-        clicked => { DjState.toggle-pfl(root.deck); }
+    // CUE (PFL) right above the fader, where the hand is. Blueprint draws
+    // it as an outline: across the whole column it read as a long empty
+    // pill, so there it keeps a button's width, centred.
+    HorizontalLayout {
+        alignment: Theme.blueprint ? LayoutAlignment.center : LayoutAlignment.stretch;
+        Button {
+            text: "CUE";
+            min-width: Theme.blueprint ? Theme.fs * 6 : 0px;
+            lit: DjState.pfl(root.deck);
+            clicked => { DjState.toggle-pfl(root.deck); }
+        }
     }
     HorizontalLayout {
         vertical-stretch: 1;
@@ -1710,6 +1769,7 @@ component Centre inherits VerticalLayout {
         height: root.compact ? 40px : 48px;
         background: Theme.bg-deeper;
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: DjState.fx-on ? Theme.accent : (disp-ta.has-hover ? Theme.border-strong : Theme.border);
         HorizontalLayout {
             padding-left: Theme.s4;
@@ -1879,6 +1939,7 @@ component Centre inherits VerticalLayout {
         Rectangle {
             background: Theme.bg;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border-strong;
             VerticalLayout {
                 padding: Theme.s3;

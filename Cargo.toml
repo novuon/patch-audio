@@ -13,6 +13,7 @@ members = [
     "crates/patch-pipewire",
     "crates/patch-meter",
     "crates/patch-record",
+    "crates/patch-mcp",
     "crates/patch-broadcast",
     "crates/patch-network",
     "crates/patch-engine",
@@ -25,6 +26,7 @@ members = [
     "crates/patch-build",
     "crates/patch-host",
     "crates/patch-surfaces",
+    "crates/patch-windows",
     "crates/patch-tune",
     "crates/patch-visual",
     "crates/patch-pattern",
@@ -34,7 +36,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.11"
+version = "0.8.12"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -58,6 +60,7 @@ patch-mock = { path = "crates/patch-mock" }
 patch-pipewire = { path = "crates/patch-pipewire" }
 patch-meter = { path = "crates/patch-meter" }
 patch-record = { path = "crates/patch-record" }
+patch-mcp = { path = "crates/patch-mcp" }
 patch-broadcast = { path = "crates/patch-broadcast" }
 patch-network = { path = "crates/patch-network" }
 patch-engine = { path = "crates/patch-engine" }
@@ -69,6 +72,7 @@ patch-ui = { path = "crates/patch-ui" }
 patch-build = { path = "crates/patch-build" }
 patch-host = { path = "crates/patch-host" }
 patch-surfaces = { path = "crates/patch-surfaces" }
+patch-windows = { path = "crates/patch-windows" }
 patch-tune = { path = "crates/patch-tune" }
 patch-visual = { path = "crates/patch-visual" }
 patch-pattern = { path = "crates/patch-pattern" }
@@ -94,22 +98,35 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
-# Trying a change on this machine: release speed, but no LTO, parallel
-# codegen and incremental builds, so a UI edit rebuilds in a fraction of the
-# time. Never shipped: releases come from `[profile.release]`.
+# Slint generates the windows as one huge module (patch-windows); with one
+# codegen unit it compiled on one core for most of a release build. 16 units:
+# a cold release build 7 m 15 s (was over 9 m warm), frame times unchanged
+# (deck strip 0.53 ms, analyser 1.55 ms vs 1.62–1.83 ms, renders_fast in
+# release, 2026-12-17).
+[profile.release.package.patch-windows]
+codegen-units = 16
+
+[profile.release.package.patch-surfaces]
+codegen-units = 16
+
+# Trying a change: release speed in the engine, but no LTO, parallel codegen
+# and incremental builds, so a small fix builds in seconds
+# (docs/development.md, section 9). Never in a public release or a kit.
 # `cargo build --profile dev-fast` → target/dev-fast/omarchy-patch.
 [profile.dev-fast]
 inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+# Test harnesses always unwind. With release's `abort`, checking or testing
+# compiled every crate twice, the windows (8 GB) included.
+panic = "unwind"
 
-# Slint generates one huge module for the windows, which compiles as one
-# codegen unit; unoptimised it takes a third of the time (a .slint edit
-# 142 s → 49 s here). The binary's own crate likewise (52 s → 1 s). The
-# engine, DSP and Slint's renderer stay optimised; time the UI on a release
-# build, not this one.
-[profile.dev-fast.package.patch-surfaces]
+# The generated windows stay unoptimised: a .slint edit 50 s. opt-level 1 drew
+# all shots only 4 % faster (20.1 vs 21.0 s; release 14.3 s). Likewise the
+# binary's own crate. The engine, the UI's own drawing code and Slint's
+# renderer are optimised.
+[profile.dev-fast.package.patch-windows]
 opt-level = 0
 
 [profile.dev-fast.package.patch]
@@ -138,3 +155,6 @@ vst3-host = { path = "vendor/vst3-host" }
 # Slint's femtovg renderer with one change: a glyph run it cannot draw is
 # skipped and logged instead of unwrapped (the unwrap aborted Patch).
 i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
+# Slint's winit backend with one change: GPU contexts ask for high priority,
+# so stem separation on the same GPU does not hold the windows back.
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }

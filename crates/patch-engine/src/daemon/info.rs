@@ -30,8 +30,11 @@ fn invalid_buffer_request_does_not_change_any_deck() {
     assert_eq!(deck_buffers(&params, Some("standard")).unwrap()[1]["mode"], "standard");
 }
 
-pub(super) fn op_status(s: &Shared, _req: &Value) -> Result<Value, String> {
+pub(super) fn op_status(s: &Shared, req: &Value) -> Result<Value, String> {
     let p = &*s.params;
+    if req["ahead"] == true {
+        s.analysis.want_ahead();
+    }
         // Take an owned graph snapshot and release the route lock before
         // reading other shared state. Mic assignment updates `mics` and then
         // `links`; keeping this guard until the response is built made status
@@ -146,7 +149,7 @@ pub(super) fn op_status(s: &Shared, _req: &Value) -> Result<Value, String> {
             "dropped": p.meters.dropped.load(Ordering::Relaxed) + p.program.dropped.load(Ordering::Relaxed),
             // Why the DJ session is not on disk, while it isn't.
             "session_save_error": crate::session::save_error(),
-            "master_db": linear_to_db(p.master()),
+            "master_db": 0.0,
             "master_mute": p.master_mute.load(Ordering::Relaxed),
             "system_post": p.system_post.load(Ordering::Relaxed),
             "system_volume": system_volume_json(p),
@@ -185,6 +188,7 @@ pub(super) fn op_status(s: &Shared, _req: &Value) -> Result<Value, String> {
         }
         // Playback strips whose audio moved to a mic lane.
         status["remote_lanes"] = json!(s.links.lock().unwrap().remote_lanes());
+        status["duck"] = duck_json(s);
         status["stretch"] = json!(crate::deck::stretch::ENGINE);
         Ok(status)
 }

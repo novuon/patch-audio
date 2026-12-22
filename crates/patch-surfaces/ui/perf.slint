@@ -64,6 +64,7 @@ component Tile inherits Rectangle {
     in property <PerfTile> t;
     background: Theme.raised;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: t.warn ? Theme.warn : Theme.border;
     VerticalLayout {
         padding: Theme.s3;
@@ -92,6 +93,7 @@ component Tile inherits Rectangle {
 component Chart inherits Rectangle {
     background: Theme.bg-deeper;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: Theme.border;
     for f in [0.25, 0.5, 0.75]: Rectangle { y: parent.height * f; height: 1px; width: parent.width; background: Theme.border; }
     Path { width: parent.width; height: parent.height; viewbox-width: 1000; viewbox-height: 100; commands: PerfState.line-native; stroke: Theme.text-dim; stroke-width: 1.5px; }
@@ -179,6 +181,7 @@ export component PerfSurface inherits Rectangle {
             height: Theme.row-h;
             background: PerfState.fair ? transparent : Theme.raised;
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: PerfState.fair ? Theme.border : Theme.warn;
             HorizontalLayout {
                 padding-left: Theme.s3;

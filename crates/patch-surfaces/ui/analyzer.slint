@@ -74,6 +74,7 @@ component RtaView inherits Rectangle {
             height: msg.preferred-height + 2 * Theme.s3;
             background: Theme.bg.with-alpha(0.85);
             border-width: 1px;
+            border-radius: Theme.r-bp;
             border-color: Theme.border-strong;
             msg := Label { text: AnalyzerState.message; tone: "dim"; small: true; }
         }
@@ -118,6 +119,7 @@ component CentreBar inherits Rectangle {
     height: 10px;
     background: Theme.bg-deeper;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: Theme.border;
     for t in [0.25, 0.5, 0.75]: Rectangle {
         x: root.width * t;

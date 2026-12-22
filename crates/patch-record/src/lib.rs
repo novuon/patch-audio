@@ -8,6 +8,7 @@
 
 pub mod daemon;
 pub mod reference;
+pub mod takes;
 pub mod wav;
 
 #[cfg(target_arch = "x86_64")]

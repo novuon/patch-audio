@@ -4,7 +4,8 @@ import { SequencerSurface, SeqState } from "sequencer.slint";
 export { SeqState, SeqTrack } from "sequencer.slint";
 import { Theme, MeterStyle, Host, SurfaceFrame, SurfaceKeys, ControllerView, SectionHeading, Label, MockBadge, EmptyState, Button } from "@patch-ui/patch-ui.slint";
 import { AudioState } from "state.slint";
-import { GraphSurface } from "graph.slint";
+import { RouterSurface, RouterState } from "router.slint";
+export { RouterState, RouterCard, RouterRow, RouterCable, RouterHead, RouterLink, RouterCell, RouterLine, RouterTable } from "router.slint";
 import { MixerSurface } from "mixer.slint";
 import { MixerClassic } from "mixer-classic.slint";
 import { DevicesSurface } from "devices.slint";
@@ -53,7 +54,7 @@ export { AiCand, AiDjState } from "aidj.slint";
 export { EqRow, EqMark, EqState } from "eq.slint";
 export { PerfTile, PerfProc, PerfNode, PerfState } from "perf.slint";
 export { SurfaceItem, UnitItem, LayoutItem, TileItem, KeyHint, SettingItem } from "@patch-ui/patch-ui.slint";
-export { GNode, GEdge, StripItem, PortItem, PortGroupItem, DeviceItem, InspRow, InspSection, PresetItem, ChannelLevel } from "state.slint";
+export { StripItem, PortItem, PortGroupItem, DeviceItem, InspRow, InspSection, PresetItem, ChannelLevel } from "state.slint";
 
 component EngineSummary inherits VerticalLayout {
     spacing: 2px;
@@ -97,8 +98,8 @@ export component PatchWindow inherits Window {
             EngineSummary { }
         }
         if root.surface == "graph": SurfaceFrame {
-            status: AudioState.rate + " · " + AudioState.nodes.length + " nodes · " + AudioState.edges.length + " routes";
-            GraphSurface { }
+            status: AudioState.rate + " · " + RouterState.connections + " connections";
+            RouterSurface { }
         }
         if root.surface == "mixer": SurfaceFrame {
             status: AudioState.strips.length + " strips · post-fader dBFS meters";

@@ -4,7 +4,8 @@
 mod aidj;
 pub mod num;
 mod console_fit;
-mod graph_layout;
+mod device_rows;
+mod router_layout;
 mod aivis;
 mod analyzer;
 mod app;
@@ -37,15 +38,14 @@ pub mod spec;
 mod keymap_tests;
 mod visual;
 mod visual_control;
+mod tokyo_launch;
 mod visual_gen;
 mod visual_gl;
 mod visual_layers;
 
-pub mod ui {
-    slint::include_modules!();
-}
+pub use patch_windows as ui;
 
-pub use app::AudioApp;
+pub use app::{AudioApp, AudioWindow};
 pub use dj::clock as clock_text;
 pub use dj::music_dir;
 pub use spec::spec;

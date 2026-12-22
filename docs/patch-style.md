@@ -15,6 +15,9 @@ JetBrains Mono for every label and value.
   and meter colours. In code `Theme.patch-style` (Slint) and `Style::Patch`
   (`patch_ui::style`).
 * **Pro gear**: the Patch look, laid out like club gear.
+* **Blueprint**: the Patch layouts drawn as a technical drawing, in the
+  theme's colours (below). In code `Theme.blueprint` (Slint) and
+  `Style::Blueprint`; `Theme.patch-style` is on with it.
 
 ## The idea
 
@@ -99,6 +102,47 @@ hides its pointer still shows its value.
 Classic, Banded and LED are unchanged; **Patch** (Meter green, Amber from
 −6 dB, red only on clipping) is a fourth style. Settings · Meters picks the
 default.
+
+## Blueprint
+
+The user's goal (2026-12-16): the line-drawn look of the reference renders
+(Patch Pro Audio and Patch DJ, and the Mic test page) for every Unit, in
+the active Omarchy theme's colours. Light, dark and blue versions are
+Omarchy themes, not palettes in Patch.
+
+* **One ink, one accent.** The ink is the theme's text (`Theme.ink`): every
+  line, label, level and waveform. The accent marks what is chosen or
+  live. Levels are the ink, their warning zone the accent
+  (`Theme.level`, `Theme.level-warn` follow); the clip lamp and the peak
+  line are the accent.
+* **No fills.** Cards, wells and controls stand on the ground
+  (`raised`, `panel`, `bg-deep`, `bg-deeper` are the ground); lines carry
+  them (`border-strong` is the ink, `border` the ink at 45 %).
+* **Shapes.** Buttons, tabs and toggles are round pills; outlined boxes in a
+  Unit's own file take `Theme.r-bp` (5 px, 0 in the other styles); cards
+  10 px, controls 6 px.
+* **Controls.** A chosen option is outlined in the accent; the call to
+  action (Play) is filled with the ink. Pads are outlined, filled with the
+  ink when on. Fader caps are outlined boxes with a centre line, rails open.
+  Knobs are an open circle with a pointer from the centre, the value as an
+  accent arc.
+* **Signals as strokes.** The deck strip, the deck overview, the Library
+  preview, the Player and the analyser are thin vertical strokes of the
+  ink with gaps between them (`scope::Colors::lines`,
+  `overview::render_lines`, `wave::mask(.., lines)`,
+  `analyzer::Colors::lines`); the spectrum bars are thin strokes; curves
+  (RTA slow line, loudness history, EQ) are the accent.
+* **Section marks.** A small accent square, then the section's name in
+  tracked caps.
+* **Meters.** One look whatever Settings · Meters says: an outlined slot,
+  the peak level in faint ink, the VU in the ink.
+
+Not restyled: the Club Booth (photoreal, from the user's photos), the
+Visualiser's and the performer's pictures (shows, not chrome). The
+broadcast stage (SIGNAL) takes the theme's ground, ink and accent.
+
+Check with `PATCH_SHOT_STYLE=blueprint` and `PATCH_SHOT_SETTLE_MS=150`
+(lets pictures drawn in Rust redraw in the style).
 
 ## Left out on purpose
 

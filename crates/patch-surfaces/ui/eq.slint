@@ -90,6 +90,7 @@ component Plot inherits Rectangle {
     changed height => { EqState.plot-h = self.height; }
     background: Theme.bg-deeper;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: Theme.border;
     // Grid: static items (decades and 0 dB stronger).
     for m in EqState.freq-marks: Rectangle {
@@ -209,6 +210,7 @@ component EqControls inherits HorizontalLayout {
     Rectangle {
         width: gl.preferred-width + 18px;
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: gta.has-hover ? Theme.text-dim : Theme.border;
         background: gta.has-hover ? Theme.hover : transparent;
         gl := Text {
@@ -279,6 +281,7 @@ export component EqSurface inherits Rectangle {
             for t in EqState.targets: Rectangle {
                 width: Math.min(tl.preferred-width + (t.app ? 34px : 18px), 190px);
                 border-width: 1px;
+                border-radius: Theme.r-bp;
                 border-color: t.id == EqState.target ? Theme.text-dim : Theme.border;
                 background: t.id == EqState.target ? Theme.selection : tta.has-hover ? Theme.hover : transparent;
                 tta := TouchArea { clicked => { EqState.target = t.id; EqState.adding = false; } }
@@ -306,6 +309,7 @@ export component EqSurface inherits Rectangle {
             Rectangle {
                 width: al.preferred-width + 18px;
                 border-width: 1px;
+                border-radius: Theme.r-bp;
                 border-color: EqState.adding ? Theme.text-dim : Theme.border;
                 background: ata.has-hover ? Theme.hover : transparent;
                 al := Text { text: "+ APP"; color: Theme.text-dim; font-family: Theme.font; font-size: Theme.fs-small; letter-spacing: 1px; vertical-alignment: center; horizontal-alignment: center; }

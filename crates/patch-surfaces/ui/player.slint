@@ -329,8 +329,9 @@ component WaveBar inherits Rectangle {
     callback seek(float);
     property <float> held;
     property <float> shown: ta.pressed ? root.held : root.progress;
-    // Drawn at twice the size: sharp on a scaled screen.
-    property <image> picture: PlayerState.wave(Math.round(self.width / 1px) * 2, Math.round(self.height / 1px) * 2, PlayerState.wave-rev);
+    // Drawn at twice the size: sharp on a scaled screen. Blueprint's strokes
+    // at the screen's own pixels: scaled, they come out uneven.
+    property <image> picture: PlayerState.wave(Theme.blueprint ? Math.round(self.width / 1phx) : Math.round(self.width / 1px) * 2, Theme.blueprint ? Math.round(self.height / 1phx) : Math.round(self.height / 1px) * 2, PlayerState.wave-rev * 2 + (Theme.blueprint ? 1 : 0));
     background: Theme.bg-deep;
     border-radius: Theme.r-control;
     clip: true;

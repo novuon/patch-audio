@@ -234,18 +234,26 @@ pub fn read(path: &str, seconds: f64) -> Reading {
 
 /// Draw a waveform as a mask (white, the shape in the alpha): the window
 /// tints it, once for what is still to come and once for what has played.
-/// Mirrored about the middle; the peaks faint, the body solid.
-pub fn mask(wave: &Wave, width: u32, height: u32) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
+/// Mirrored about the middle; the peaks faint, the body solid. `lines`
+/// (Blueprint): thin solid strokes with gaps, the overview's; the window
+/// asks at its size in screen pixels.
+pub fn mask(wave: &Wave, width: u32, height: u32, lines: bool) -> slint::SharedPixelBuffer<slint::Rgba8Pixel> {
     let (width, height) = (width.clamp(1, 4096), height.clamp(1, 1024));
     let mut image = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
     let pixels = image.make_mut_slice();
     pixels.fill(slint::Rgba8Pixel { r: 255, g: 255, b: 255, a: 0 });
     let (w, h) = (width as usize, height as usize);
     let middle = h as f64 / 2.0;
+    const PITCH: usize = crate::overview::STROKE_PITCH;
     for x in 0..w {
-        // Every column this pixel covers: the loudest shows.
-        let from = x * BINS / w;
-        let to = (((x + 1) * BINS).div_ceil(w)).clamp(from + 1, BINS);
+        if lines && x % PITCH >= crate::overview::STROKE {
+            continue;
+        }
+        // Every column this pixel covers (in Blueprint, its stroke's whole
+        // cell): the loudest shows.
+        let (ca, cb) = if lines { (x - x % PITCH, x - x % PITCH + PITCH) } else { (x, x + 1) };
+        let from = ca * BINS / w;
+        let to = ((cb.min(w) * BINS).div_ceil(w)).clamp(from + 1, BINS);
         if from >= wave.filled {
             break;
         }
@@ -256,7 +264,9 @@ pub fn mask(wave: &Wave, width: u32, height: u32) -> slint::SharedPixelBuffer<sl
         let rms_half = rms * (middle - 1.0);
         for y in 0..h {
             let off = ((y as f64 + 0.5) - middle).abs();
-            let alpha = if off <= rms_half.max(0.5) {
+            let alpha = if lines {
+                if off <= peak_half.max(0.5) { 255 } else { continue }
+            } else if off <= rms_half.max(0.5) {
                 255
             } else if off <= peak_half {
                 105
@@ -327,7 +337,7 @@ mod tests {
         // The first pixel's eight columns are silent.
         wave.peak[..8].fill(0);
         wave.rms[..8].fill(0);
-        let image = mask(&wave, 200, 40);
+        let image = mask(&wave, 200, 40, false);
         let px = image.as_slice();
         let alpha = |x: usize, y: usize| px[y * 200 + x].a;
         // Read so far: the left half only.
@@ -341,6 +351,23 @@ mod tests {
         // Silence keeps a centre line.
         assert_eq!(alpha(0, 20), 255);
         assert_eq!(alpha(0, 10), 0);
+    }
+
+    #[test]
+    fn blueprint_draws_solid_strokes_with_gaps() {
+        let wave = Wave { peak: vec![255; BINS], rms: vec![128; BINS], filled: BINS, done: false };
+        let image = mask(&wave, 200, 40, true);
+        let px = image.as_slice();
+        let alpha = |x: usize, y: usize| px[y * 200 + x].a;
+        // A stroke 2 px wide on a 5 px pitch, solid to the peak.
+        for x in 0..2 {
+            assert_eq!(alpha(x, 2), 255);
+            assert_eq!(alpha(x, 20), 255);
+        }
+        for x in 2..5 {
+            assert_eq!(alpha(x, 20), 0, "the gap at {x}");
+        }
+        assert_eq!(alpha(5, 20), 255);
     }
 
     #[test]

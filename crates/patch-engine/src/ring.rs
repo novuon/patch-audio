@@ -10,7 +10,7 @@
 //! consume). Each call site says which thread owns that side.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 pub struct Ring<T: Copy> {
     slots: Box<[UnsafeCell<T>]>,
@@ -110,6 +110,31 @@ impl<T: Copy> Ring<T> {
         self.len() == 0
     }
 
+    /// The next slot the consumer takes (monotonic).
+    pub fn front(&self) -> usize {
+        self.tail.load(Ordering::Acquire)
+    }
+
+    /// Any thread: copy the items at `start..` (as [`Ring::front`] counts)
+    /// that are waiting in the ring, taking nothing. False when they are not
+    /// all there, or the consumer passed `start` meanwhile (`out` is then
+    /// meaningless).
+    pub fn peek_at(&self, start: usize, out: &mut [T]) -> bool {
+        let head = self.head.load(Ordering::Acquire);
+        if start + out.len() > head || self.tail.load(Ordering::Acquire) > start {
+            return false;
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            // SAFETY: a published slot (below `head`). The producer rewrites
+            // it only after the consumer has passed it, which the second
+            // look at `tail` finds: the copy is then thrown away, as a
+            // seqlock reader throws away a torn one.
+            *o = unsafe { std::ptr::read_volatile(self.slots[(start + i) & self.mask].get()) };
+        }
+        fence(Ordering::Acquire);
+        self.tail.load(Ordering::Relaxed) <= start
+    }
+
     /// Room left (producer side).
     pub fn free(&self) -> usize {
         self.capacity() - self.len()
@@ -179,6 +204,21 @@ impl<T: Copy> Ring<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peeking_takes_nothing_and_refuses_what_is_not_there() {
+        let r = Ring::new(8, 0u32);
+        assert!(unsafe { r.push_slice(&[1, 2, 3, 4, 5, 6]) });
+        assert_eq!(unsafe { r.skip(4) }, 4);
+        assert!(unsafe { r.push_slice(&[7, 8, 9, 10]) });
+        let at = r.front();
+        let mut got = [0; 4];
+        assert!(r.peek_at(at + 1, &mut got), "across the wrap");
+        assert_eq!(got, [6, 7, 8, 9]);
+        assert_eq!(r.len(), 6, "nothing taken");
+        assert!(!r.peek_at(at + 3, &mut got), "past the newest");
+        assert!(!r.peek_at(at - 1, &mut got), "already consumed");
+    }
 
     #[test]
     fn bulk_slices_wrap_preserve_order() {

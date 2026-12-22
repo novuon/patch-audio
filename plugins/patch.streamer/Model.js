@@ -146,17 +146,19 @@ function defaultAudioValue(sources) {
 }
 
 function buildStartPayload(form) {
-  var kind = String(form.kind || "rtmp");
+  // Twitch is a saved service profile. Only the transport goes to the daemon.
+  var twitch = form.kind === "twitch";
+  var kind = twitch ? "rtmp" : String(form.kind || "rtmp");
   var isVideoKind = (kind === "rtmp" || kind === "srt");
   var payload = {
     kind: kind,
-    target: String(form.target || "").trim(),
+    target: twitch ? "rtmps://ingest.global-contribute.live-video.net/app" : String(form.target || "").trim(),
     source: String(form.source || ""),
     label: String(form.sourceLabel || form.source || "Audio"),
     mount: String(form.mount || "patch"),
     user: String(form.user || "source"),
-    password: String(form.password || ""),
-    key: String(form.key || "").trim(),
+    password: kind === "icecast" ? String(form.password || "") : "",
+    key: !isVideoKind ? "" : String((twitch ? form.twitchKey : form.key) || "").trim(),
     codec: isVideoKind ? "aac" : String(form.codec || "opus"),
     bitrate: Number(form.bitrate) || 128,
     rate: Number(form.rate) || 48000,
@@ -164,6 +166,7 @@ function buildStartPayload(form) {
     name: "Patch Streamer",
     picture: isVideoKind ? String(form.picture || "output:STREAM") : "none"
   };
+  if (twitch && payload.picture === "none") payload.picture = "output:STREAM";
   if (isVideoKind && form.preset) {
     payload.video_preset = String(form.preset);
   }
@@ -180,7 +183,7 @@ function lastErrorLine(stderrText) {
   return "";
 }
 
-var KINDS = ["rtmp", "srt", "icecast", "file"];
+var KINDS = ["rtmp", "twitch", "srt", "icecast", "file"];
 
 function validKind(kind) {
   return KINDS.indexOf(String(kind)) >= 0;
@@ -191,6 +194,7 @@ function validKind(kind) {
 // too) unless the key is already part of the URL the service gave.
 function missingSetting(kind, target, key) {
   var t = String(target || "").trim();
+  if (kind === "twitch") return String(key || "").trim() ? "" : "key";
   if (kind === "file") return t === "" ? "file" : "";
   if (t === "") return "server";
   if (kind === "rtmp" && String(key || "").trim() === "") {
@@ -219,4 +223,32 @@ function displayTarget(kind, target) {
   if (!m) return "";
   var path = (m[3] || "").split("/").filter(function(p) { return p !== ""; });
   return m[2] + (path.length > 0 ? "/" + path[0] : "");
+}
+
+// One named rule follows STREAM even if Hyprland assigns a new workspace.
+// Replacing it also overrides an earlier hide rule when bars are requested.
+function floatingBarRule(show) {
+  return 'hl.window_rule({name="patch-stream-floating-bars",enabled=true,' +
+    'match={class="^omarchy[.]patch$",workspace="m[STREAM]",float=true},' +
+    'tag="' + (show ? "+" : "-") + 'omarchy-titlebar",["hyprbars:no_bar"]=' +
+    (show ? "false" : "true") + '})';
+}
+
+// A window title as an exact Hyprland regex inside a Lua string.
+function titleRegex(title) {
+  var clean = String(title).replace(/[\u0000-\u001f\u007f]/g, "")
+  var re = "^" + clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$"
+  return '"' + re.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'
+}
+
+// Opacity for windows of one title, on STREAM only.
+function opacityRule(index, title, alpha) {
+  var a = Math.max(0.2, Math.min(1, Number(alpha) || 1)).toFixed(2)
+  return 'hl.window_rule({name="patch-stream-opacity-' + index + '",enabled=true,' +
+    'match={title=' + titleRegex(title) + ',workspace="m[STREAM]"},' +
+    'opacity="' + a + ' override ' + a + ' override ' + a + ' override"})'
+}
+
+function opacityRuleOff(index) {
+  return 'hl.window_rule({name="patch-stream-opacity-' + index + '",enabled=false,match={title="^$"}})'
 }

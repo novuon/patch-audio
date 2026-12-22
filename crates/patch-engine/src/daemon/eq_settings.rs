@@ -110,14 +110,18 @@ pub(super) fn set_eq_state(s: &Shared, target: &str, st: patch_core::eq::EqState
             all.insert(deck.to_string(), st.clone());
         }
     }
-    if let Ok(t) = serde_json::to_string_pretty(&*all) {
+    save_eq(&all);
+    master_eq_json(&st)
+}
+
+pub(super) fn save_eq(all: &std::collections::BTreeMap<String, patch_core::eq::EqState>) {
+    if let Ok(t) = serde_json::to_string_pretty(all) {
         let _ = std::fs::create_dir_all(crate::session::state_dir());
         let tmp = eq_path().with_extension("json.tmp");
         if std::fs::write(&tmp, t).is_ok() {
             let _ = std::fs::rename(&tmp, eq_path());
         }
     }
-    master_eq_json(&st)
 }
 
 /// Saved EQ presets (`patch-eq` JSON files, one per preset).

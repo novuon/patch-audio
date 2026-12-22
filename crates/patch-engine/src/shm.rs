@@ -15,10 +15,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 const MAGIC: u64 = 0x5041_5443_484d_5452; // "PATCHMTR"
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 /// Blocks kept: at 1024 frames and 48 kHz, 5 s (the UI keeps ~3 s).
 pub const SLOTS: usize = 256;
 pub const BANDS: usize = 64;
+/// Chunks of levels read ahead that are kept: 170 ms at 48 kHz.
+pub const AHEAD_SLOTS: usize = 64;
 const NAMES: usize = 1024;
 
 /// One meter block as the engine measured it (linear values).
@@ -47,6 +49,30 @@ pub struct Block {
     pub bus_peak: [[f32; 2]; BUSES],
 }
 
+/// The decks' levels before they are heard (v10): one chunk of what they
+/// have rendered ahead, stamped with the time it plays (`crate::ahead`).
+/// The fields read as those of [`Block`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ahead {
+    pub nsec: u64,
+    pub rate: u32,
+    pub frames: u32,
+    /// What could be read ahead: bit d, deck d; [`AHEAD_BOOTH`], the DJ
+    /// Booth's sum; [`AHEAD_PROGRAM`], the program. The rest is live only.
+    pub ok: u32,
+    pub pad: u32,
+    pub deck_peak: [[f32; 2]; MAX_DECKS],
+    pub deck_abs: [[f32; 2]; MAX_DECKS],
+    pub dj_peak: [f32; 2],
+    pub dj_abs: [f32; 2],
+    pub out_peak: [f32; 2],
+}
+
+/// See [`Ahead::ok`].
+pub const AHEAD_BOOTH: u32 = 1 << 8;
+pub const AHEAD_PROGRAM: u32 = 1 << 9;
+
 /// The engine's state now: program analysis and the DJ mixer.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -66,6 +92,11 @@ pub struct Now {
     /// the deck has no stems attached.
     pub stems: [[f32; 4]; 4],
     pub stem_levels: [[f32; 4]; 4],
+    /// The program's VU and spectrum read ahead (v10), as they will be when
+    /// `ahead_nsec` plays; 0: live only.
+    pub ahead_nsec: u64,
+    pub ahead_vu: [f32; 2],
+    pub ahead_spectrum: [f32; BANDS],
     /// Channel names, comma-separated (UTF-8, zero-padded).
     pub names: [u8; NAMES],
 }
@@ -83,12 +114,19 @@ struct Header {
     slots: u32,
     /// The newest block's number (block n lives in slot n % SLOTS).
     newest: AtomicU64,
+    /// The same for the chunks read ahead, whose ring follows the blocks'.
+    newest_ahead: AtomicU64,
     /// Bumped by the writer at least every few ms while it runs.
     beat: AtomicU64,
     now: Slot<Now>,
 }
 
 fn size() -> usize {
+    ahead_at() + AHEAD_SLOTS * std::mem::size_of::<Slot<Ahead>>()
+}
+
+/// Where the ring of chunks read ahead starts (both slots align to 8).
+fn ahead_at() -> usize {
     std::mem::size_of::<Header>() + SLOTS * std::mem::size_of::<Slot<Block>>()
 }
 
@@ -118,6 +156,14 @@ impl Map {
     }
 }
 
+impl Map {
+    fn ahead(&self, n: u64) -> &Slot<Ahead> {
+        let i = (n % AHEAD_SLOTS as u64) as usize;
+        // SAFETY: i < AHEAD_SLOTS; the ring ends the mapping, within size().
+        unsafe { &*((self.ptr.add(ahead_at()) as *const Slot<Ahead>).add(i)) }
+    }
+}
+
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: ptr/len are the mmap result.
@@ -143,6 +189,7 @@ fn map(fd: i32, len: usize, write: bool) -> Option<Map> {
 pub struct Writer {
     map: Map,
     newest: u64,
+    newest_ahead: u64,
 }
 
 impl Writer {
@@ -174,7 +221,7 @@ impl Writer {
             (*h).slots = SLOTS as u32;
         }
         std::fs::rename(&tmp, p).ok()?;
-        Some(Writer { map, newest: 0 })
+        Some(Writer { map, newest: 0, newest_ahead: 0 })
     }
 
     fn write<T: Copy>(slot: &Slot<T>, v: &T) {
@@ -216,6 +263,14 @@ impl Writer {
         self.map.header().newest.store(n, Ordering::Release);
     }
 
+    /// One chunk read ahead, in the order it plays.
+    pub fn ahead(&mut self, v: &Ahead) {
+        let n = self.newest_ahead + 1;
+        Self::write(self.map.ahead(n), v);
+        self.newest_ahead = n;
+        self.map.header().newest_ahead.store(n, Ordering::Release);
+    }
+
     pub fn now(&mut self, v: &Now) {
         Self::write(&self.map.header().now, v);
     }
@@ -238,6 +293,9 @@ impl Now {
             eq: [[0.0; 4]; 4],
             stems: [[f32::NAN; 4]; 4],
             stem_levels: [[0.0; 4]; 4],
+            ahead_nsec: 0,
+            ahead_vu: [patch_model::audio::SILENCE_DB; 2],
+            ahead_spectrum: [-120.0; BANDS],
             names: [0; NAMES],
         }
     }
@@ -353,6 +411,16 @@ impl Reader {
         (newest, out)
     }
 
+    /// The chunks read ahead after `since`, as [`Reader::blocks_since`].
+    pub fn ahead_since(&self, since: u64) -> (u64, Vec<Ahead>) {
+        let newest = self.map.header().newest_ahead.load(Ordering::Acquire);
+        let from = (since + 1).max((newest + 1).saturating_sub(AHEAD_SLOTS as u64)).max(1);
+        let out = (from..=newest)
+            .filter_map(|n| Self::read(self.map.ahead(n)).map(|(_, b)| b))
+            .collect();
+        (newest, out)
+    }
+
     pub fn now(&self) -> Option<Now> {
         Self::read(&self.map.header().now)
             .filter(|(s, _)| *s > 0)
@@ -392,6 +460,13 @@ mod tests {
             got.last().unwrap().deck_secs[2].is_nan(),
             "decks past the count: none"
         );
+        for i in 0..70u64 {
+            w.ahead(&Ahead { nsec: i, ok: 1, deck_peak: [[i as f32; 2]; MAX_DECKS], ..Default::default() });
+        }
+        let (newest, ahead) = r.ahead_since(0);
+        assert_eq!((newest, ahead.len()), (70, AHEAD_SLOTS));
+        assert_eq!(ahead.last().unwrap().deck_peak[3], [69.0; 2]);
+        assert_eq!(r.ahead_since(68).1.len(), 2);
         let (_, few) = r.blocks_since(298);
         assert_eq!(few.len(), 2);
         assert!(r.now().is_none(), "no state yet");

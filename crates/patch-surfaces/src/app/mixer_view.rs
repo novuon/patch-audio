@@ -79,27 +79,6 @@ impl AudioApp {
         }
     }
 
-    /// Nodes and routes on the signal path through the selection.
-    pub(super) fn path(&self, routes: &[Route], sel: &str) -> HashSet<String> {
-        let mut seen: HashSet<String> = HashSet::from([sel.to_string()]);
-        for downstream in [true, false] {
-            let mut frontier = vec![sel.to_string()];
-            while let Some(n) = frontier.pop() {
-                for r in routes {
-                    let (from, to) = if downstream {
-                        (r.from, r.to)
-                    } else {
-                        (r.to, r.from)
-                    };
-                    if from == n && seen.insert(to.to_string()) {
-                        frontier.push(to.to_string());
-                    }
-                }
-            }
-        }
-        seen
-    }
-
     pub(super) fn downstream(&self, routes: &[Route], from: &str) -> HashSet<String> {
         let mut seen = HashSet::new();
         let mut frontier = vec![from.to_string()];
@@ -113,272 +92,10 @@ impl AudioApp {
         seen
     }
 
+    /// The routing changed: the Routers read it again, and the virtual
+    /// devices Patch made.
     pub(super) fn rebuild_graph(&self) {
-        let nodes = self.provider_nodes();
-        let routes = self.provider.borrow().routes();
-        let strips = self.provider.borrow().strips();
-        let routeable: HashSet<String> = nodes
-            .iter()
-            .filter(|n| !self.provider.borrow().targets(n.id).is_empty())
-            .map(|n| n.id.to_string())
-            .collect();
-        let sel = self.selected.borrow().clone();
-        let path = self.path(&routes, &sel);
-        // Share a row across the three columns when a cable joins them, so the
-        // line runs across instead of arcing from a centered block to a centered block.
-        // Device blocks stay together: a routed port is not lifted out of its device.
-        let kinds: Vec<NodeKind> = nodes.iter().map(|n| n.kind).collect();
-        let presented = crate::graph_layout::device_rows(
-            &nodes
-                .iter()
-                .map(|n| (n.kind, n.name))
-                .collect::<Vec<_>>(),
-        );
-        let groups: Vec<u32> = presented.iter().map(|row| row.group).collect();
-        let index = |id: &str| nodes.iter().position(|n| n.id == id);
-        let route_ix: Vec<(usize, usize)> = routes
-            .iter()
-            .filter_map(|r| Some((index(r.from)?, index(r.to)?)))
-            .collect();
-        let positions = crate::graph_layout::place(&kinds, &groups, &route_ix);
-        let plugin_node = self.plugin_node();
-        let plugin_visible = plugin_node.is_some();
-        let mut rows = [0i32; 3];
-        let placed: Vec<_> = nodes
-            .into_iter()
-            .zip(positions)
-            .zip(presented)
-            .map(|((n, (c, r)), row)| {
-                rows[c as usize] = rows[c as usize].max(r + 1);
-                (n, c, r, row)
-            })
-            .collect();
-        if plugin_visible {
-            rows[1] += 1;
-        }
-        let pos = |id: &str| {
-            placed
-                .iter()
-                .find(|(n, ..)| n.id == id)
-                .map(|(_, c, r, _)| (*c, *r))
-        };
-        let muted = |id: &str| strips.iter().any(|s| s.node == id && s.mute);
-        let name_of = |id: &'static str| -> String {
-            placed
-                .iter()
-                .find(|(n, ..)| n.id == id)
-                .map(|(_, _, _, row)| {
-                    if row.nest && !row.device.is_empty() {
-                        format!("{} · {}", row.device, row.name)
-                    } else {
-                        row.name.clone()
-                    }
-                })
-                .unwrap_or_else(|| id.to_string())
-        };
-
         let virtuals = self.provider.borrow().virtual_devices();
-        let virtual_id_of = |id: &str| -> i32 {
-            virtuals
-                .iter()
-                .find(|v| v.name == id)
-                .and_then(|v| i32::try_from(v.id).ok())
-                .unwrap_or(0)
-        };
-        let mut g: Vec<GNode> = placed
-            .iter()
-            .map(|(n, c, r, row)| {
-                let detail = self.node_detail(n);
-                let detail = if row.nest || detail.is_empty() || detail == "—" || detail == row.name
-                {
-                    String::new()
-                } else {
-                    detail
-                };
-                GNode {
-                    id: n.id.into(),
-                    name: row.name.as_str().into(),
-                    col: *c,
-                    row: *r,
-                    channels: n.channels as i32,
-                    detail: detail.into(),
-                    targets: {
-                        let t: Vec<String> = routes
-                            .iter()
-                            .filter(|r| r.from == n.id)
-                            .map(|r| name_of(r.to))
-                            .collect();
-                        if t.is_empty() {
-                            SharedString::from("")
-                        } else {
-                            format!("→ {}", t.join(", ")).into()
-                        }
-                    },
-                    selected: n.id == sel,
-                    related: n.id != sel && path.contains(n.id),
-                    muted: muted(n.id),
-                    hardware: matches!(
-                        n.role,
-                        NodeRole::HardwareIn { .. } | NodeRole::HardwareOut { .. }
-                    ),
-                    routeable: routeable.contains(n.id),
-                    nest: row.nest,
-                    head: row.head,
-                    virtual_id: virtual_id_of(n.id),
-                }
-            })
-            .collect();
-        if let Some((on, name, detail)) = plugin_node {
-            g.push(GNode {
-                id: "patch.plugins".into(),
-                name: name.into(),
-                col: 1,
-                row: rows[1] - 1,
-                channels: 2,
-                detail: detail.into(),
-                targets: "→ MAIN output".into(),
-                selected: false,
-                related: false,
-                muted: !on,
-                hardware: false,
-                routeable: false,
-                nest: false,
-                head: true,
-                virtual_id: 0,
-            });
-        }
-        let e: Vec<GEdge> = routes
-            .iter()
-            .filter_map(|r| {
-                let (a_col, a_row) = pos(r.from)?;
-                let (b_col, b_row) = pos(r.to)?;
-                let removable = self.provider.borrow().edge_removable(r.from, r.to);
-                Some(GEdge {
-                    from_id: r.from.into(),
-                    to_id: r.to.into(),
-                    from_name: name_of(r.from).into(),
-                    to_name: name_of(r.to).into(),
-                    a_col,
-                    a_row,
-                    b_col,
-                    b_row,
-                    channels: r.channels as i32,
-                    selected: path.contains(r.from) && path.contains(r.to),
-                    muted: muted(r.from),
-                    removable,
-                })
-            })
-            .collect();
-        self.nodes.set_vec(g);
-        self.edges.set_vec(e);
-        let counts = ModelRc::new(VecModel::from(rows.to_vec()));
-        self.broadcast(|s| s.set_col_rows(counts.clone()));
-        self.rebuild_midi_and_virtuals();
-    }
-
-    /// Populate the MIDI patchbay (3 columns by port topology) and virtual device list.
-    pub(super) fn rebuild_midi_and_virtuals(&self) {
-        let midi = self.provider.borrow().midi_graph();
-        let virtuals = self.provider.borrow().virtual_devices();
-
-        // Place MIDI nodes left-to-right by signal flow:
-        //   col 0: outputs only (senders / controllers)
-        //   col 1: inputs + outputs (bridges / hardware interfaces)
-        //   col 2: inputs only (receivers / softsynths)
-        let mut columns: [Vec<&MidiNode>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for n in &midi.nodes {
-            let has_in = !n.inputs.is_empty();
-            let has_out = !n.outputs.is_empty();
-            let col = match (has_in, has_out) {
-                (false, true) => 0,
-                (true, true) => 1,
-                (true, false) => 2,
-                (false, false) => 1,
-            };
-            columns[col].push(n);
-        }
-
-        let col_x = [24.0f32, 328.0, 632.0];
-        let mut gnodes = Vec::new();
-        let mut out_pos: HashMap<u64, (f32, f32, String)> = HashMap::new();
-        let mut in_pos: HashMap<u64, (f32, f32, String)> = HashMap::new();
-        let mut max_y: f32 = 420.0;
-
-        for (c, col_nodes) in columns.iter().enumerate() {
-            let mut y = 36.0f32;
-            for n in col_nodes {
-                let port_rows = n.inputs.len().max(n.outputs.len()).max(1);
-                let h = routing::MIDI_PORT_TOP + port_rows as f32 * routing::MIDI_PORT_STEP + 10.0;
-                let inputs: Vec<GMidiPort> = n
-                    .inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let py = y + routing::MIDI_PORT_TOP + i as f32 * routing::MIDI_PORT_STEP + 10.0;
-                        in_pos.insert(p.id, (col_x[c], py, format!("{} · {}", n.label, p.label)));
-                        GMidiPort {
-                            id: i32::try_from(p.id).unwrap_or(0),
-                            label: p.label.as_str().into(),
-                            full_name: p.name.as_str().into(),
-                            row: i as i32,
-                        }
-                    })
-                    .collect();
-                let outputs: Vec<GMidiPort> = n
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let py = y + routing::MIDI_PORT_TOP + i as f32 * routing::MIDI_PORT_STEP + 10.0;
-                        out_pos.insert(
-                            p.id,
-                            (col_x[c] + routing::MIDI_BOX_W, py, format!("{} · {}", n.label, p.label)),
-                        );
-                        GMidiPort {
-                            id: i32::try_from(p.id).unwrap_or(0),
-                            label: p.label.as_str().into(),
-                            full_name: p.name.as_str().into(),
-                            row: i as i32,
-                        }
-                    })
-                    .collect();
-                gnodes.push(GMidiNode {
-                    id: n.id.as_str().into(),
-                    label: n.label.as_str().into(),
-                    col: c as i32,
-                    x: col_x[c],
-                    y,
-                    height: h,
-                    inputs: ModelRc::new(VecModel::from(inputs)),
-                    outputs: ModelRc::new(VecModel::from(outputs)),
-                });
-                y += h + 14.0;
-                max_y = max_y.max(y + 24.0);
-            }
-        }
-
-        let gedges: Vec<GMidiEdge> = midi
-            .links
-            .iter()
-            .filter_map(|l| {
-                let (x1, y1, out_lbl) = out_pos.get(&l.out_port)?;
-                let (x2, y2, in_lbl) = in_pos.get(&l.in_port)?;
-                Some(GMidiEdge {
-                    link_id: i32::try_from(l.id).unwrap_or(0),
-                    out_port: i32::try_from(l.out_port).unwrap_or(0),
-                    in_port: i32::try_from(l.in_port).unwrap_or(0),
-                    x1: *x1,
-                    y1: *y1,
-                    x2: *x2,
-                    y2: *y2,
-                    label: format!("{out_lbl} → {in_lbl}").into(),
-                })
-            })
-            .collect();
-
-        let midi_count = gnodes.len() as i32;
-        self.midi_nodes.set_vec(gnodes);
-        self.midi_edges.set_vec(gedges);
         let vitems: Vec<GVirtualItem> = virtuals
             .into_iter()
             .map(|v| GVirtualItem {
@@ -389,17 +106,14 @@ impl AudioApp {
             })
             .collect();
         self.virtual_devices.set_vec(vitems);
-        self.broadcast(|s| {
-            s.set_midi_count(midi_count);
-            s.set_midi_width(920.0);
-            s.set_midi_height(max_y);
-        });
+        self.rebuild_router();
     }
 
     /// Faders moved elsewhere (the DJ Booth's own volume, an AI fade, the
     /// CLI, MIDI): the Mixer's strips follow, row by row, without a rebuild.
     pub(super) fn sync_strips(&self) {
         self.rebuild_buses();
+        self.sync_router_gain();
         let all = self.provider.borrow().strips();
         let shown: Vec<_> = all.iter().filter(|s| !s.node.starts_with("engine.deck-")).collect();
         if shown.len() != self.strips.row_count()
@@ -541,6 +255,7 @@ impl AudioApp {
 
     pub(super) fn rebuild_strips(&self) {
         self.rebuild_buses();
+        self.sync_router_gain();
         let sel = self.selected.borrow().clone();
         let outputs: Vec<OutputItem> = self
             .provider
@@ -847,29 +562,6 @@ impl AudioApp {
         self.rebuild_graph();
         self.rebuild_strips();
         self.rebuild_selection();
-    }
-
-    pub(super) fn move_selection(&self, dx: i32, dy: i32) {
-        let nodes: Vec<GNode> = self.nodes.iter().collect();
-        let cur = nodes
-            .iter()
-            .find(|n| n.selected)
-            .cloned()
-            .unwrap_or_else(|| nodes[0].clone());
-        let target_col = (cur.col + dx).clamp(0, 2);
-        let in_col: Vec<&GNode> = nodes.iter().filter(|n| n.col == target_col).collect();
-        let row = if dx != 0 {
-            // Keep roughly the same vertical position when changing column.
-            let rows_cur = nodes.iter().filter(|n| n.col == cur.col).count().max(1) as f32;
-            ((cur.row as f32 + 0.5) / rows_cur * in_col.len() as f32) as i32
-        } else {
-            cur.row + dy
-        };
-        let row = row.clamp(0, in_col.len() as i32 - 1);
-        if let Some(n) = in_col.iter().find(|n| n.row == row) {
-            let id = n.id.to_string();
-            self.select(&id);
-        }
     }
 
     /// A deck strip in the Mixer is the DJ Booth's channel fader: one value,

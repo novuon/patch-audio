@@ -380,6 +380,7 @@ component ControlStrip inherits Rectangle {
                 height: 28px;
                 y: (parent.height - self.height) / 2;
                 border-width: 1px;
+                border-radius: Theme.r-bp;
                 border-color: root.on ? Theme.accent : Theme.border-strong;
                 background: root.on ? Theme.accent-soft : transparent;
                 Text { text: root.b-now ? "B" : "A"; color: root.on ? Theme.accent : Theme.text-dim; font-family: Theme.font; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
@@ -460,6 +461,7 @@ component NowCard inherits Rectangle {
                 height: self.width;
                 property <bool> on: root.b-now ? DjState.deck-b.playing : DjState.deck-a.playing;
                 border-width: 1px;
+                border-radius: Theme.r-bp;
                 border-color: self.on ? Theme.accent : Theme.border-strong;
                 background: self.on ? Theme.accent-soft : transparent;
                 Text { text: root.b-now ? "B" : "A"; color: parent.on ? Theme.accent : Theme.text-dim; font-family: Theme.font; font-size: Theme.fs-large; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
@@ -972,6 +974,7 @@ component ReportsView inherits VerticalLayout {
     if DjWorkspaceState.details != "": Rectangle {
         background: Theme.raised;
         border-width: 1px;
+        border-radius: Theme.r-bp;
         border-color: Theme.border;
         VerticalLayout { padding: Theme.s3; Label { text: DjWorkspaceState.details; tone: "dim"; small: true; wrap: word-wrap; } }
     }

@@ -17,7 +17,7 @@ use super::stems::{Controls, Mix, STRIDE};
 use super::transport::{CHUNK, Cmd, Grid, Tag, Transport};
 use crate::ring::Ring;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -152,6 +152,14 @@ pub struct Shared {
     step: AtomicU64,
     cursor_seq: AtomicU64,
     cursor_sample: AtomicU64,
+    /// Where the rings stand at `cursor_sample` (published with it): the
+    /// audio's and tags' fronts and the frames left of the tag playing.
+    /// `cursor_steady`: what waits plays from there without a gap (no
+    /// restart, seek or timed start under way). See [`Shared::ahead`].
+    cursor_audio: AtomicUsize,
+    cursor_tags: AtomicUsize,
+    cursor_left: AtomicU32,
+    cursor_steady: AtomicBool,
     rt_generation: AtomicU32,
     /// The consumer's output-frame counter at `next_src` (published with
     /// it): when that frame plays.
@@ -226,6 +234,10 @@ impl Shared {
             step: AtomicU64::new(0f64.to_bits()),
             cursor_seq: AtomicU64::new(0),
             cursor_sample: AtomicU64::new(0),
+            cursor_audio: AtomicUsize::new(0),
+            cursor_tags: AtomicUsize::new(0),
+            cursor_left: AtomicU32::new(0),
+            cursor_steady: AtomicBool::new(false),
             rt_generation: AtomicU32::new(0),
             next_out: AtomicU64::new(0),
             graph_sample: AtomicU64::new(0),
@@ -335,6 +347,56 @@ impl Shared {
                 return (frame, step, sample);
             }
         }
+    }
+
+    /// Where the audio rendered ahead starts, for a reader that looks at it
+    /// before the callback plays it. None while the deck restarts, seeks or
+    /// waits for a timed start: what waits is not what plays next.
+    pub(crate) fn ahead(&self) -> Option<Ahead> {
+        for _ in 0..4 {
+            let before = self.cursor_seq.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let left = self.cursor_left.load(Ordering::Relaxed) as usize;
+            let at = Ahead {
+                sample: self.cursor_sample.load(Ordering::Relaxed) + left as u64,
+                audio: self.cursor_audio.load(Ordering::Relaxed) + left * STRIDE,
+                tag: self.cursor_tags.load(Ordering::Relaxed),
+                generation: self.generation.load(Ordering::Acquire),
+            };
+            let steady = self.cursor_steady.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            if self.cursor_seq.load(Ordering::Relaxed) == before {
+                let playing = self.rt_generation.load(Ordering::Acquire);
+                return (steady && playing == at.generation).then_some(at);
+            }
+        }
+        None
+    }
+
+    /// The next rendered chunk at `at`, into `lanes` (`STRIDE` per frame):
+    /// its frames and whether they carry stems; `at` moves past it. None
+    /// when it is not rendered yet, or already taken by the callback.
+    pub(crate) fn look_ahead(&self, at: &mut Ahead, lanes: &mut [f32]) -> Option<(usize, bool)> {
+        let mut tag = [Tag::default()];
+        if !self.tags.peek_at(at.tag, &mut tag) || tag[0].generation != at.generation {
+            return None;
+        }
+        let n = tag[0].frames as usize;
+        if n * STRIDE > lanes.len() || !self.audio.peek_at(at.audio, &mut lanes[..n * STRIDE]) {
+            return None;
+        }
+        at.tag += 1;
+        at.audio += n * STRIDE;
+        at.sample += n as u64;
+        Some((n, tag[0].bundle))
+    }
+
+    /// The sample a scheduled stop silences the deck from.
+    pub(crate) fn stops_at(&self) -> u64 {
+        self.scheduled_stop.load(Ordering::Acquire)
     }
 
     /// Frames rendered and waiting for the RT consumer. Tests that drive
@@ -829,6 +891,16 @@ fn refresh_status(dst: &mut Status, t: &Transport, sh: &Shared) {
     dst.grid = t.grid;
 }
 
+/// A place in a deck's rendered audio: the graph sample it plays at, and
+/// where it is in the rings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Ahead {
+    pub sample: u64,
+    pub audio: usize,
+    pub tag: usize,
+    pub generation: u32,
+}
+
 /// RT side of one deck: the tag being played and how far into it.
 pub struct Consumer {
     cur: Option<Tag>,
@@ -866,7 +938,7 @@ pub struct Consumer {
 const SWITCH_FADE: u32 = 256;
 const DECK_CEILING: f32 = 0.94406086; // −0.5 dBFS
 
-fn guard_frame(gain: &mut f32, release: f32, mut frame: [f32; 4]) -> [f32; 4] {
+pub(crate) fn guard_frame(gain: &mut f32, release: f32, mut frame: [f32; 4]) -> [f32; 4] {
     let peak = frame.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
     let required = if peak > DECK_CEILING {
         DECK_CEILING / peak
@@ -960,6 +1032,7 @@ impl Consumer {
             .store(cursor_seq.wrapping_add(1), Ordering::Release);
         sh.cursor_sample
             .store(graph_sample.saturating_add(n as u64), Ordering::Relaxed);
+        sh.cursor_steady.store(false, Ordering::Relaxed);
         sh.cursor_seq
             .store(cursor_seq.wrapping_add(2), Ordering::Release);
         sh.next_out.store(self.played, Ordering::Release);
@@ -1183,6 +1256,16 @@ impl Consumer {
         sh.step.store(next.1.to_bits(), Ordering::Relaxed);
         sh.cursor_sample.store(
             self.graph_sample.saturating_add(n as u64),
+            Ordering::Relaxed,
+        );
+        sh.cursor_audio.store(sh.audio.front(), Ordering::Relaxed);
+        sh.cursor_tags.store(sh.tags.front(), Ordering::Relaxed);
+        sh.cursor_left.store(
+            self.cur.map_or(0, |t| t.frames.saturating_sub(self.used)),
+            Ordering::Relaxed,
+        );
+        sh.cursor_steady.store(
+            self.started == want && self.switching.is_none() && self.skip == 0,
             Ordering::Relaxed,
         );
         sh.cursor_seq

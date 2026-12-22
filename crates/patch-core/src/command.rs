@@ -240,6 +240,33 @@ pub enum Command {
     SetGain { strip: String, db: f32 },
     #[serde(rename = "mixer.set_mute")]
     SetMute { strip: String, muted: bool },
+    /// A strip's send to a bus ("aux1", "aux2", "fx1", "fx2"): its level,
+    /// or off without one; before the strip's fader or after it.
+    #[serde(rename = "mixer.send")]
+    Send {
+        strip: String,
+        bus: String,
+        #[serde(default)]
+        db: Option<f32>,
+        #[serde(default)]
+        pre: Option<bool>,
+    },
+    /// Ducking: everything but the microphones goes down by `depth_db`
+    /// while `mic` carries a voice above `threshold_db` (peak, dBFS).
+    /// Unset fields stay as they are.
+    #[serde(rename = "mixer.duck")]
+    Duck {
+        on: bool,
+        #[serde(default)]
+        mic: Option<String>,
+        #[serde(default)]
+        depth_db: Option<f32>,
+        #[serde(default)]
+        threshold_db: Option<f32>,
+    },
+    /// A microphone lane in the Patch mix (heard, recorded, broadcast) or not.
+    #[serde(rename = "mic.monitor")]
+    MicMonitor { mic: String, on: bool },
     // Router
     /// Send an application's stream through Patch (`through`) or straight to
     /// the system output.
@@ -612,6 +639,10 @@ pub enum Origin {
     Cli,
     /// The AI DJ (or any automation).
     Ai,
+    /// An outside AI agent, through Patch's MCP server (`patch-mcp`). It acts
+    /// for the user, so it may route, record and run a set, but only with the
+    /// commands [`agent_may`] lists, and it can't make anything jump in level.
+    Agent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -621,6 +652,9 @@ pub struct Limits {
     /// Largest gain change a single command may make (dB). Protects ears
     /// and speakers from jumps; people at a fader are exempt.
     pub max_gain_step_db: Option<f32>,
+    /// Largest rise a single command may make (dB), counted from −30 dB for
+    /// anything quieter. Turning down is never limited by this.
+    pub max_gain_rise_db: Option<f32>,
     pub may_mute: bool,
     pub may_reroute: bool,
     pub may_record: bool,
@@ -634,6 +668,7 @@ impl Limits {
             min_gain_db: -96.0,
             max_gain_db: 12.0,
             max_gain_step_db: None,
+            max_gain_rise_db: None,
             may_mute: true,
             may_reroute: true,
             may_record: true,
@@ -650,6 +685,11 @@ impl Limits {
                 may_reroute: false,
                 may_record: false,
                 max_crossfade_step: Some(0.25),
+                ..open
+            },
+            Origin::Agent => Limits {
+                max_gain_db: 6.0,
+                max_gain_rise_db: Some(12.0),
                 ..open
             },
         }
@@ -678,12 +718,42 @@ fn reject<T>(why: impl Into<String>) -> Result<T, Rejected> {
     Err(Rejected(why.into()))
 }
 
+/// The commands an outside agent has: levels, sends, ducking, microphones in
+/// or out of the mix, recording, and a set from start to end. Everything else
+/// (decks, EQ, plugins, deleting, broadcasting) is refused until someone
+/// decides it belongs here.
+pub fn agent_may(cmd: &Command) -> bool {
+    use crate::dj_workspace::SessionAction as A;
+    match cmd {
+        Command::SetGain { .. }
+        | Command::SetMute { .. }
+        | Command::Send { .. }
+        | Command::Duck { .. }
+        | Command::MicMonitor { .. }
+        | Command::RecordStart { .. }
+        | Command::RecordStop => true,
+        Command::DjSession { request } => {
+            matches!(request, A::Start { .. } | A::Pause | A::Resume | A::End)
+        }
+        _ => false,
+    }
+}
+
 /// Check `cmd` against the limits for `origin`. Returns the command to run,
 /// which is the same command, never a silently adjusted one: a request
 /// outside the limits is refused, with the reason.
 pub fn validate(cmd: Command, origin: Origin, ctx: &Context) -> Result<Command, Rejected> {
     let l = Limits::for_origin(origin);
     let name_ok = |s: &str| !s.trim().is_empty() && s.len() <= 256;
+    if origin == Origin::Agent && !agent_may(&cmd) {
+        return reject("not available to agents");
+    }
+    if origin == Origin::Agent
+        && let Command::SetGain { strip, .. } | Command::SetMute { strip, .. } | Command::Send { strip, .. } = &cmd
+        && strip.trim().to_lowercase().starts_with("deck-")
+    {
+        return reject("a deck's own level belongs to the DJ mixer: use dj, the decks together");
+    }
     match &cmd {
         Command::StemControl { stem, value, .. } => {
             if !crate::stems::valid_id(stem) {
@@ -726,6 +796,49 @@ pub fn validate(cmd: Command, origin: Origin, ctx: &Context) -> Result<Command, 
                     db - now
                 ));
             }
+            if let (Some(rise), Some(now)) = (l.max_gain_rise_db, ctx.current_gain_db)
+                && db - now.max(-30.0) > rise
+            {
+                return reject(format!(
+                    "that raises the level from {now:.1} to {db:.1} dB at once; go up at most {rise:.0} dB at a time"
+                ));
+            }
+        }
+        Command::Send { strip, bus, db, .. } => {
+            if !name_ok(strip) {
+                return reject("no strip named");
+            }
+            if !["aux1", "aux2", "fx1", "fx2"].contains(&bus.as_str()) {
+                return reject("bus is aux1, aux2, fx1 or fx2");
+            }
+            if db.is_some_and(|d| !d.is_finite() || !(-60.0..=6.0).contains(&d)) {
+                return reject("a send is −60 … +6 dB, or off");
+            }
+            if !l.may_reroute {
+                return reject("rerouting is not allowed from here");
+            }
+        }
+        Command::Duck { mic, depth_db, threshold_db, .. } => {
+            if mic.as_deref().is_some_and(|m| !crate::mic::channel(m)) {
+                return reject("expected mic-1 through mic-16");
+            }
+            if depth_db.is_some_and(|d| !d.is_finite() || !(3.0..=40.0).contains(&d)) {
+                return reject("ducking turns the music down by 3 … 40 dB");
+            }
+            if threshold_db.is_some_and(|d| !d.is_finite() || !(-60.0..=-10.0).contains(&d)) {
+                return reject("the ducking threshold is −60 … −10 dBFS");
+            }
+            if !l.may_mute {
+                return reject("ducking is not allowed from here");
+            }
+        }
+        Command::MicMonitor { mic, .. } => {
+            if !crate::mic::channel(mic) {
+                return reject("expected mic-1 through mic-16");
+            }
+            if !l.may_reroute {
+                return reject("rerouting is not allowed from here");
+            }
         }
         Command::SetMute { strip, muted } => {
             if !name_ok(strip) {
@@ -758,6 +871,11 @@ pub fn validate(cmd: Command, origin: Origin, ctx: &Context) -> Result<Command, 
         Command::Restore => {}
         Command::RecordStart { .. } | Command::RecordStop if !l.may_record => {
             return reject("the recorder is not available from here");
+        }
+        Command::RecordStart { source, .. }
+            if origin == Origin::Agent && !matches!(source.as_deref(), None | Some("program" | "aux1" | "aux2")) =>
+        {
+            return reject("an agent records program, aux1 or aux2");
         }
         Command::RecordStart { .. } if ctx.recording => return reject("already recording"),
         Command::RecordStart { .. } | Command::RecordStop => {}
@@ -1143,7 +1261,7 @@ impl Command {
 
     /// The CLI grammar, as typed after `omarchy-patch`.
     pub const USAGE: &'static str = "route <app> | bypass <app> | send <from> <to> | restore | \
-gain <strip> <dB> | mute <strip> | unmute <strip> | record start [source] [s24|f32] | record stop | \
+gain <strip> <dB> | aux <strip> <aux1|aux2|fx1|fx2> <dB>|off | duck on [mic-N] [depth dB] | duck off | mute <strip> | unmute <strip> | record start [source] [s24|f32] | record stop | \
 dj start|stop [--force] | deck a|b|c|d load <name>|play|pause|toggle|cue|eject|tempo <±%>|keylock on|off|key <±st>|sync | xfader <0…1>";
 
     /// Parse the CLI grammar (words after the program name).
@@ -1171,6 +1289,24 @@ dj start|stop [--force] | deck a|b|c|d load <name>|play|pause|toggle|cue|eject|t
             ["gain", strip, v] => Command::SetGain {
                 strip: strip.to_string(),
                 db: db(v)?,
+            },
+            ["aux", strip, bus, level] => Command::Send {
+                strip: strip.to_string(),
+                bus: bus.to_string(),
+                db: if *level == "off" { None } else { Some(db(level)?) },
+                pre: None,
+            },
+            ["duck", "off"] => Command::Duck {
+                on: false,
+                mic: None,
+                depth_db: None,
+                threshold_db: None,
+            },
+            ["duck", "on", rest @ ..] if rest.len() <= 2 => Command::Duck {
+                on: true,
+                mic: rest.iter().find(|w| w.starts_with("mic-")).map(|w| w.to_string()),
+                depth_db: rest.iter().find(|w| !w.starts_with("mic-")).map(|w| db(w)).transpose()?,
+                threshold_db: None,
             },
             ["mute", strip] => Command::SetMute {
                 strip: strip.to_string(),
@@ -1412,6 +1548,95 @@ dj start|stop [--force] | deck a|b|c|d load <name>|play|pause|toggle|cue|eject|t
             },
             _ => return Err(format!("usage: {}", Self::USAGE)),
         })
+    }
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    fn check(json: &str, now: Option<f32>) -> Result<Command, String> {
+        let ctx = Context { current_gain_db: now, ..Default::default() };
+        validate(Command::from_json(json)?, Origin::Agent, &ctx).map_err(|e| e.0)
+    }
+
+    #[test]
+    fn an_agent_has_the_listed_commands_and_no_others() {
+        for ok in [
+            r#"{"op":"mixer.send","strip":"Chromium","bus":"aux1","db":0}"#,
+            r#"{"op":"mixer.send","strip":"Chromium","bus":"aux1"}"#,
+            r#"{"op":"mixer.duck","on":true,"mic":"mic-1","depth_db":14}"#,
+            r#"{"op":"mic.monitor","mic":"mic-1","on":true}"#,
+            r#"{"op":"recorder.start"}"#,
+            r#"{"op":"recorder.start","source":"aux1"}"#,
+            r#"{"op":"dj.session","request":{"action":"pause"}}"#,
+            r#"{"op":"dj.session","request":{"action":"start","set":{"mode":"act"}}}"#,
+        ] {
+            assert!(check(ok, None).is_ok(), "{ok}");
+        }
+        assert!(check(r#"{"op":"recorder.start","source":"microphone"}"#, None).is_err());
+        for no in [
+            r#"{"op":"dj.eject","deck":"a"}"#,
+            r#"{"op":"dj.stop","force":true}"#,
+            r#"{"op":"router.restore"}"#,
+            r#"{"op":"eq.save","name":"x"}"#,
+            r#"{"op":"dj.session","request":{"action":"stop_now"}}"#,
+            r#"{"op":"dj.session","request":{"action":"sources","collections":[1]}}"#,
+        ] {
+            assert_eq!(check(no, None).unwrap_err(), "not available to agents", "{no}");
+        }
+    }
+
+    #[test]
+    fn an_agent_turns_down_freely_and_up_in_steps() {
+        let gain = |db: f32, now: f32| {
+            check(&format!(r#"{{"op":"mixer.set_gain","strip":"master","db":{db}}}"#), Some(now))
+        };
+        assert!(gain(-60.0, 0.0).is_ok());
+        assert!(gain(0.0, -12.0).is_ok());
+        assert!(gain(0.0, -13.0).is_err());
+        assert!(gain(-18.0, -120.0).is_ok(), "from silence: −18 dB first");
+        assert!(gain(0.0, -120.0).is_err());
+        assert!(gain(7.0, 6.0).is_err());
+    }
+
+    #[test]
+    fn sends_and_ducking_are_bounded_for_everyone_and_closed_to_auto_mix() {
+        let run = |json: &str, origin| {
+            validate(Command::from_json(json).unwrap(), origin, &Context::default())
+        };
+        for bad in [
+            r#"{"op":"mixer.send","strip":"x","bus":"main","db":0}"#,
+            r#"{"op":"mixer.send","strip":"x","bus":"aux1","db":7}"#,
+            r#"{"op":"mixer.send","strip":"","bus":"aux1","db":0}"#,
+            r#"{"op":"mixer.duck","on":true,"mic":"mic-17"}"#,
+            r#"{"op":"mixer.duck","on":true,"depth_db":60}"#,
+            r#"{"op":"mixer.duck","on":true,"threshold_db":0}"#,
+            r#"{"op":"mic.monitor","mic":"deck-a","on":true}"#,
+        ] {
+            assert!(run(bad, Origin::User).is_err(), "{bad}");
+        }
+        for json in [
+            r#"{"op":"mixer.send","strip":"x","bus":"aux1","db":0}"#,
+            r#"{"op":"mixer.duck","on":true}"#,
+            r#"{"op":"mic.monitor","mic":"mic-1","on":true}"#,
+        ] {
+            assert!(run(json, Origin::User).is_ok());
+            assert!(run(json, Origin::Ai).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_speaks_sends_and_ducking() {
+        assert_eq!(
+            Command::parse_cli(&["aux", "Chromium", "aux1", "-6"]),
+            Ok(Command::Send { strip: "Chromium".into(), bus: "aux1".into(), db: Some(-6.0), pre: None })
+        );
+        assert_eq!(
+            Command::parse_cli(&["duck", "on", "mic-2", "18"]),
+            Ok(Command::Duck { on: true, mic: Some("mic-2".into()), depth_db: Some(18.0), threshold_db: None })
+        );
+        assert!(Command::parse_cli(&["duck", "on", "loud"]).is_err());
     }
 }
 

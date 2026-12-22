@@ -33,7 +33,7 @@ const fn w(id: &'static str, styles: &'static [Style]) -> Window {
 }
 
 const WINDOWS: &[Window] = &[
-    w("graph", &[&[("ui/graph.slint", "GraphSurface"), ("ui/graph.slint", "NodeBox")]]),
+    w("graph", &[&[("ui/router.slint", "RouterSurface"), ("ui/router.slint", "Connector")]]),
     w(
         "mixer",
         &[&[("ui/mixer.slint", "MixerSurface")], &[("ui/mixer-classic.slint", "MixerClassic")]],

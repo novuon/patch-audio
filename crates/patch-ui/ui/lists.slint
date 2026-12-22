@@ -41,7 +41,24 @@ export component SectionHeading inherits Rectangle {
         padding-right: root.pad;
         padding-bottom: 2px;
         spacing: Theme.s3;
-        Label {
+        // Blueprint: a small accent square, then the name in tracked
+        // caps, as a drawing's section marks ("■ 02 / SIGNAL").
+        if Theme.blueprint: VerticalLayout {
+            alignment: center;
+            Rectangle { width: 7px; height: 7px; background: Theme.accent; }
+        }
+        if Theme.blueprint: Text {
+            text: root.text.to-uppercase();
+            color: Theme.ink;
+            font-family: Theme.font-ui;
+            font-size: Theme.fs-small;
+            font-weight: Theme.ui-weight;
+            letter-spacing: Theme.caps-track;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            min-width: self.preferred-width;
+        }
+        if !Theme.blueprint: Label {
             text: root.text;
             tone: "bright";
             font-family: Theme.font-ui;

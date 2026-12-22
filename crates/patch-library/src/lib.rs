@@ -2090,6 +2090,24 @@ impl Library {
             .unwrap_or_default()
     }
 
+    /// Every track's hot cues that has any, by path, in one query.
+    pub fn hot_cues(&self) -> Result<Vec<(String, Vec<Option<f64>>)>, String> {
+        let mut statement = self
+            .db
+            .prepare("SELECT t.path, p.data FROM tracks t JOIN performance p ON p.track_id=t.id")
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .flatten()
+            .filter_map(|(path, json)| {
+                let cues = serde_json::from_str::<Performance>(&json).ok()?.hot_cues;
+                cues.iter().any(Option::is_some).then_some((path, cues))
+            })
+            .collect())
+    }
+
     /// Human-authored fixed beat grids keyed by source path. Kept separate
     /// from analyzer records so cache refreshes cannot replace them.
     pub fn manual_performance_grids(

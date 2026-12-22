@@ -1006,11 +1006,18 @@ fn validate_source(source: &str) -> Result<(), String> {
     Err("Enter an existing audio file or an HTTP(S) stream URL.".into())
 }
 
+/// A reading is dropped rather than late: the next one is on its way.
+const READ_REPLY: Duration = Duration::from_millis(300);
+/// What the user asked for. mpv can answer late while it opens a file or the
+/// sound card; at 300 ms a pause that did arrive was reported as an error.
+const ACT_REPLY: Duration = Duration::from_secs(2);
+
 fn call(command: Value) -> Result<Value, String> {
     request(socket(), command)
 }
 fn request(socket: PathBuf, command: Value) -> Result<Value, String> {
-    Ipc::connect(socket)?.command(command)
+    let reply = if command[0] == "get_property" { READ_REPLY } else { ACT_REPLY };
+    Ipc::connect_for(socket, reply)?.command(command)
 }
 struct Ipc {
     reader: BufReader<UnixStream>,
@@ -1019,15 +1026,18 @@ struct Ipc {
 }
 impl Ipc {
     fn connect(socket: PathBuf) -> Result<Self, String> {
+        Self::connect_for(socket, READ_REPLY)
+    }
+    fn connect_for(socket: PathBuf, reply: Duration) -> Result<Self, String> {
         let stream =
             UnixStream::connect(socket).map_err(|_| "Open a file to start playback.".to_owned())?;
         stream
-            .set_write_timeout(Some(Duration::from_millis(300)))
+            .set_write_timeout(Some(reply))
             .map_err(|e| e.to_string())?;
         Ok(Self {
             reader: BufReader::new(stream),
             serial: 0,
-            deadline: Instant::now() + Duration::from_millis(300),
+            deadline: Instant::now() + reply,
         })
     }
     fn command(&mut self, command: Value) -> Result<Value, String> {
@@ -1271,6 +1281,26 @@ mod tests {
         assert!(main.contains(&json!({"op":"send","channel":"app-4","bus":"aux1","db":null,"pre":true})));
         assert!(main.contains(&json!({"op":"gain","channel":"app-4","db":0.0})));
         assert!(main.contains(&json!({"op":"pfl","channel":"app-4","on":false})));
+    }
+
+    #[test]
+    fn a_command_waits_for_a_slow_player_and_a_reading_does_not() {
+        for (command, answered) in [
+            (json!(["set_property", "pause", true]), true),
+            (json!(["get_property", "path"]), false),
+        ] {
+            let path = std::env::temp_dir().join(format!("patch-player-slow-{}-{answered}.sock", std::process::id()));
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                BufReader::new(stream.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = writeln!(stream, "{}", json!({"request_id": 1, "error": "success"}));
+            });
+            assert_eq!(request(path.clone(), command).is_ok(), answered);
+            worker.join().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

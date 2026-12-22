@@ -3,7 +3,7 @@
 use super::*;
 
 impl HostedApp for AudioApp {
-    type Window = PatchWindow;
+    type Window = AudioWindow;
 
     fn id() -> AppId {
         AppId::Patch
@@ -255,7 +255,10 @@ impl HostedApp for AudioApp {
             | Command::EqReset { .. }
             | Command::EqPreset { .. }
             | Command::EqSave { .. }
-            | Command::EqApp { .. }) => {
+            | Command::EqApp { .. }
+            | Command::Send { .. }
+            | Command::Duck { .. }
+            | Command::MicMonitor { .. }) => {
                 if !self.is_live() {
                     return Err("the DJ session runs on the live engine".into());
                 }
@@ -656,6 +659,7 @@ impl HostedApp for AudioApp {
                     patch_ui::style::Style::Classic => "Patch's Omarchy look".into(),
                     patch_ui::style::Style::Patch => "the same layouts in Patch's own style".into(),
                     patch_ui::style::Style::Pro => "Patch style, laid out like club gear".into(),
+                    patch_ui::style::Style::Blueprint => "the Patch layouts drawn in lines, in the theme's colours".into(),
                 },
                 group: "Style".into(),
                 on: styles.default == style,
@@ -667,7 +671,7 @@ impl HostedApp for AudioApp {
             rows.push(patch_host::SettingRow {
                 id: format!("style:unit:{key}"),
                 label: format!("{label}: {}", own.map_or("as all units", |v| v.label())),
-                detail: "click: as all units → Classic → Patch → Pro gear".into(),
+                detail: "click: as all units → Classic → Patch → Pro gear → Blueprint".into(),
                 group: "Style".into(),
                 on: own.is_some(),
                 action: false,
@@ -899,6 +903,7 @@ impl HostedApp for AudioApp {
         } else {
             dj::library()
         };
+        let library_items: Vec<Arc<LibraryItem>> = library_items.into_iter().map(Arc::new).collect();
         let shot_library = frozen && !live_shots();
         let shot_status = shot_library.then(|| dj::demo_library_status(&library_items));
         let shot_ready = if shot_library {
@@ -951,12 +956,9 @@ impl HostedApp for AudioApp {
         let app = Rc::new_cyclic(|me| AudioApp {
             plugins: Default::default(),
             provider: RefCell::new(provider),
-            nodes: Rc::default(),
-            edges: Rc::default(),
             graph_dragging: Cell::new(false),
             graph_dirty: Cell::new(false),
-            midi_nodes: Rc::default(),
-            midi_edges: Rc::default(),
+            router: Default::default(),
             virtual_devices: Rc::default(),
             strips: Rc::default(),
             in_channels: Rc::default(),
@@ -1078,6 +1080,7 @@ impl HostedApp for AudioApp {
             auto_gain: Cell::new(dj_now.auto_gain),
             cues: RefCell::new(stored_cues),
             cues_stamp: Cell::new(None),
+            cues_read: RefCell::default(),
             mission_cues: RefCell::default(),
             heads: Cell::new([(0.0, Instant::now(), false, 1.0); 4]),
             phones_name: RefCell::new(if frozen {
@@ -1232,7 +1235,7 @@ impl HostedApp for AudioApp {
         app
     }
 
-    fn create(self: &Rc<Self>, surface: &str) -> PatchWindow {
+    fn create(self: &Rc<Self>, surface: &str) -> AudioWindow {
         let t0 = Instant::now();
         let w = PatchWindow::new().expect("create window");
         let t_new = t0.elapsed();
@@ -1241,6 +1244,18 @@ impl HostedApp for AudioApp {
         // in sync_window with the Theme's colours (drawn with the built-in
         // palette, they kept it until something else redrew them).
         patch_ui::apply_theme!(&w, &patch_ui::load_palette());
+        // And the style, for the same reason: Blueprint draws those images
+        // in its own ink (`PATCH_SHOT_STYLE` for headless shots).
+        {
+            let style = std::env::var("PATCH_SHOT_STYLE")
+                .ok()
+                .and_then(|v| patch_ui::style::Style::parse(&v))
+                .unwrap_or_else(|| patch_ui::style::load().style(surface));
+            let t = w.global::<Theme>();
+            t.set_patch_style(style.patch_style());
+            t.set_pro(style.pro());
+            t.set_blueprint(style.blueprint());
+        }
         self.bind(&w);
         let t_bind = t0.elapsed();
         self.sync_window(&w);
@@ -1255,7 +1270,7 @@ impl HostedApp for AudioApp {
                 (t0.elapsed() - t_sync).as_millis()
             );
         }
-        w
+        AudioWindow(w)
     }
 }
 

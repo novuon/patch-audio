@@ -176,7 +176,7 @@ impl LongAudioPermit {
 /// below independently invalidate their own cached outputs.
 pub const VERSION: u32 = 7;
 pub const BEAT_ANALYZER_VERSION: u32 = 11;
-pub const GRID_ANALYZER_VERSION: u32 = 6;
+pub const GRID_ANALYZER_VERSION: u32 = 7;
 pub const KEY_ANALYZER_VERSION: u32 = 2;
 pub const HARMONY_ANALYZER_VERSION: u32 = harmony::ANALYZER_VERSION;
 pub const LEVELS_ANALYZER_VERSION: u32 = 1;
@@ -1539,11 +1539,16 @@ pub fn analyse_file(path: &Path) -> Result<Analysis, String> {
             {
                 return Err("analysis schema changed before cache commit".into());
             }
-            cache_store::merge(
-                &baseline,
-                &computed,
-                &latest.unwrap_or(serde_json::Value::Null),
-            )
+            // Read the way the baseline was: an f32 written as 0.1 comes
+            // back as another f64 than the field's own, and every refresh
+            // of a grid looked like a conflict and was never stored.
+            let latest = match latest {
+                Some(v) => serde_json::from_value::<Analysis>(v)
+                    .and_then(|a| serde_json::to_value(&a))
+                    .map_err(|e| e.to_string())?,
+                None => serde_json::Value::Null,
+            };
+            cache_store::merge(&baseline, &computed, &latest)
         })
         .and_then(|merged| serde_json::from_value(merged).map_err(|e| e.to_string()));
         match committed {
@@ -1609,6 +1614,23 @@ fn refresh_stale(a: &mut Analysis, stereo: &[f32]) -> Vec<(f64, f64)> {
         .collect();
     let mut raw_tempo_scores = Vec::new();
 
+    if a.analyzers.beat == BEAT_ANALYZER_VERSION && a.analyzers.grid != GRID_ANALYZER_VERSION {
+        a.grid = a
+            .bpm
+            .filter(|_| a.bpm_confidence >= 0.3)
+            .and_then(|bpm| grid::measure(&mono, half, bpm, a.beat_offset));
+        a.analyzers.grid = GRID_ANALYZER_VERSION;
+        // The kick turned out to be elsewhere in the beat: the beats, the
+        // bars and the sections counted from the old phase go with it.
+        if a.grid.as_ref().is_some_and(|g| {
+            let beats = (g.offset - a.beat_offset) * g.bpm / 60.0;
+            (beats - beats.round()).abs() > 0.1
+        }) {
+            a.analyzers.beat = 0;
+            a.analyzers.structure = 0;
+        }
+    }
+
     if a.analyzers.beat != BEAT_ANALYZER_VERSION {
         let (onsets, onset_rate) = tempo::onset_envelope(&mono, half);
         let low_onsets = tempo::low_onset_envelope(&mono, half, 150.0);
@@ -1643,13 +1665,6 @@ fn refresh_stale(a: &mut Analysis, stereo: &[f32]) -> Vec<(f64, f64)> {
         a.analyzers.beat = BEAT_ANALYZER_VERSION;
     }
 
-    if a.analyzers.grid != GRID_ANALYZER_VERSION {
-        a.grid = a
-            .bpm
-            .filter(|_| a.bpm_confidence >= 0.3)
-            .and_then(|bpm| grid::measure(&mono, half, bpm, a.beat_offset));
-        a.analyzers.grid = GRID_ANALYZER_VERSION;
-    }
     // Store the phase `use_grid()` applies anyway. Decks sync on the measured
     // grid, so a cached tempo and first beat that disagree with it are simply
     // wrong: a detector locked to the off-beat left them half a beat out.

@@ -741,7 +741,7 @@ pub struct LibraryItem {
 }
 
 /// The favourite tracks' paths, for the decks and the Library's sort.
-pub(crate) fn favourite_paths(items: &[LibraryItem]) -> std::collections::HashSet<String> {
+pub(crate) fn favourite_paths(items: &[std::sync::Arc<LibraryItem>]) -> std::collections::HashSet<String> {
     items.iter().filter(|i| i.favourite).map(|i| i.url.clone()).collect()
 }
 
@@ -800,7 +800,7 @@ pub fn demo_library() -> Vec<LibraryItem> {
 
 /// Folders and drives behind [`demo_library`], so a screenshot's Where list
 /// matches the paths.
-pub(crate) fn demo_library_status(items: &[LibraryItem]) -> patch_engine::librarian::Status {
+pub(crate) fn demo_library_status(items: &[std::sync::Arc<LibraryItem>]) -> patch_engine::librarian::Status {
     let music = music_dir().to_string_lossy().into_owned();
     let tally = |root: &str| {
         let n = items.iter().filter(|i| i.url.starts_with(&format!("{root}/"))).count();
@@ -841,7 +841,7 @@ pub(crate) fn demo_library_status(items: &[LibraryItem]) -> patch_engine::librar
 /// Readiness for the screenshot rows. Salt is the one to check; streams
 /// have none.
 pub(crate) fn demo_readiness(
-    items: &[LibraryItem],
+    items: &[std::sync::Arc<LibraryItem>],
 ) -> std::collections::HashMap<String, (patch_library::Readiness, Option<String>)> {
     items
         .iter()
@@ -860,7 +860,7 @@ pub(crate) fn demo_readiness(
 /// Which screenshot tracks sit in which demo collection, so a crate can
 /// show the folder its files share.
 pub(crate) fn demo_memberships(
-    items: &[LibraryItem],
+    items: &[std::sync::Arc<LibraryItem>],
 ) -> std::collections::HashMap<i64, std::collections::HashSet<String>> {
     let take = |pred: fn(&LibraryItem) -> bool| {
         items.iter().filter(|i| pred(i)).map(|i| i.url.clone()).collect()
@@ -1313,16 +1313,15 @@ fn a_frozen_booth_never_reloads_and_an_unmoved_library_need_not() {
 pub fn load_cues() -> std::collections::HashMap<String, Cues> {
     let mut cues = std::collections::HashMap::new();
     if let Ok(db) = patch_library::open_quick()
-        && let Ok(tracks) = db.tracks()
+        && let Ok(set) = db.hot_cues()
     {
-        for t in tracks {
-            let values = db.performance(t.id).hot_cues;
+        for (path, values) in set {
             let mut hot = [None; HOT_CUES];
             for (i, v) in values.into_iter().take(HOT_CUES).enumerate() {
                 hot[i] = v;
             }
             if hot.iter().any(Option::is_some) {
-                cues.insert(t.path, hot);
+                cues.insert(path, hot);
             }
         }
     }

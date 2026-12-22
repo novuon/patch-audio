@@ -31,11 +31,9 @@ zbus = "5"
 # The Visualiser drawn on the GPU (Slint's own GL context; Slint builds it).
 glow = "0.18"
 patch-ui.workspace = true
+patch-windows.workspace = true
 patch-host.workspace = true
 slint.workspace = true
-
-[build-dependencies]
-patch-build.workspace = true
 
 [lints]
 workspace = true

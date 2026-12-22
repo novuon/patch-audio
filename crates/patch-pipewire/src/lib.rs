@@ -326,9 +326,15 @@ fn ensure_system_sounds(pw: &Pactl, target: Option<&str>, sinks: &[SinkInfo]) ->
     Some(target.to_string())
 }
 
-/// From a level drawn to it being on the screen: half a 60 fps UI tick,
-/// and one refresh of the focused monitor (Hyprland's; 60 Hz otherwise).
-fn display_s() -> f64 {
+/// One refresh of the focused monitor (Hyprland's; 60 Hz otherwise).
+///
+/// What a window draws is seen 2.5 refreshes later: it draws on the
+/// compositor's frame callback, the compositor shows it at the second
+/// refresh after that (measured 2026-12-19 with wp_presentation, Hyprland,
+/// 60 Hz: 32.7 ms from commit to scan-out), and the middle of the screen is
+/// scanned half a refresh on. What the UI's tick sets waits another half,
+/// on average, for the window to draw.
+fn refresh_s() -> f64 {
     static S: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
         let hz = std::process::Command::new("hyprctl")
@@ -346,8 +352,18 @@ fn display_s() -> f64 {
             })
             .filter(|hz| *hz >= 20.0)
             .unwrap_or(60.0);
-        0.5 / 60.0 + 1.0 / hz
+        1.0 / hz
     })
+}
+
+/// From a window drawing to its frame being seen.
+fn drawn_s() -> f64 {
+    2.5 * refresh_s()
+}
+
+/// From the UI's tick to what it set being seen.
+fn ticked_s() -> f64 {
+    3.0 * refresh_s()
 }
 
 /// The device a mic channel's source belongs to, and whether the source is
@@ -1221,8 +1237,10 @@ impl PipeWireAudioProvider {
         }
     }
 
-    /// Engine block to ear: the output path and the trim.
-    fn engine_delay_ns(&self) -> u64 {
+    /// Engine block to ear (the output path and the trim) less the time
+    /// `screen` seconds take to show it. Below zero the screen is the
+    /// slower one: show what will be heard then, not what is heard now.
+    fn engine_delay_ns(&self, screen: f64) -> i64 {
         if self.reference == patch_model::timing::MeterReference::Engine {
             return 0;
         }
@@ -1233,24 +1251,23 @@ impl PipeWireAudioProvider {
             .unwrap_or(0.0)
             / 1000.0;
         let path = self.output_path_s().0;
-        // The screen shows a level later than it is drawn: half a UI frame
-        // waiting for the tick, then one refresh to the panel. Showing it
-        // that much earlier puts the needle on the beat you hear.
-        ((path + trim - display_s()).clamp(0.0, 2.5) * 1e9) as u64
+        // Cut off at zero this left every meter and beat light ~30 ms late.
+        ((path + trim - screen).clamp(-0.1, 2.5) * 1e9) as i64
     }
 
     /// Meters with the engine: program and bus from its stamped blocks,
     /// streams from their taps, all shown when they are heard.
     fn engine_meters(&mut self, _t: f64) -> MeterFrame {
         self.engine.poll();
-        let delay = self.engine_delay_ns();
+        let delay = self.engine_delay_ns(ticked_s());
+        self.engine.head_delay = self.engine_delay_ns(drawn_s());
         let (ch, out) = self.engine.take_due(delay);
-        let snap = self.engine.snap_due(delay).cloned().unwrap_or_default();
+        let snap = self.engine.snap_due(delay).unwrap_or_default();
 
         // Streams: taps, delayed like the program (they feed the bus).
         let now = Instant::now();
         let due = now
-            .checked_sub(std::time::Duration::from_nanos(delay))
+            .checked_sub(std::time::Duration::from_nanos(delay.max(0) as u64))
             .unwrap_or(now);
         self.history.push_back(Raw {
             at: now,
@@ -2376,7 +2393,7 @@ impl AudioProvider for PipeWireAudioProvider {
             return;
         }
         if node == "master" && self.engine.live() {
-            let _ = self.engine.set_master(Some(db), None);
+            // Program mix is fixed at unity. Never fall through to the sink.
             return;
         }
         if node == "master" {
@@ -2433,7 +2450,7 @@ impl AudioProvider for PipeWireAudioProvider {
             return;
         }
         if node == "master" && self.engine.live() {
-            let _ = self.engine.set_master(None, Some(mute));
+            self.engine.set_master_mute(mute);
             return;
         }
         if let Some(ch) = node.strip_prefix("engine.") {
@@ -3067,6 +3084,15 @@ impl AudioProvider for PipeWireAudioProvider {
         } else {
             vec![]
         }
+    }
+
+    fn screen_lead(&self) -> (f64, f64) {
+        if !self.engine.live()
+            || self.reference == patch_model::timing::MeterReference::Engine
+        {
+            return (0.0, 0.0);
+        }
+        (drawn_s(), ticked_s() - drawn_s())
     }
 
     fn deck_loads(&self) -> Vec<u32> {

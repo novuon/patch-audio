@@ -42,6 +42,13 @@ if [[ -f $UNITS/patch-remote.service ]]; then
   rm -f "$UNITS"/patch-remote.service "$UNITS"/patch-remote-follow.path "$UNITS"/patch-remote-follow.service
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
+# Patch in the Claude app (`omarchy-patch mcp remote on`); your tunnel stays.
+if [[ -f $UNITS/patch-mcp-remote.service ]]; then
+  say "Removing Patch from the Claude app"
+  systemctl --user disable --now patch-mcp-remote.service >/dev/null 2>&1 || true
+  rm -f "$UNITS/patch-mcp-remote.service" "${XDG_CONFIG_HOME:-$HOME/.config}"/omarchy-patch/mcp-remote/*.json
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
 rm -f "$PREFIX/bin/patch-remote" "$PREFIX/share/omarchy-patch/patch-remote-launch"
 rm -f "$PREFIX/bin/patch-streamer"
 
@@ -78,6 +85,10 @@ rm -f "$BIN" "$APPS"/omarchy-patch.desktop "$APPS"/omarchy-patch-*.desktop  # th
 rm -f "$PREFIX/share/icons/hicolor/scalable/apps/omarchy-patch.svg" \
       "$PREFIX/share/icons/hicolor/scalable/apps/omarchy-patch-red.svg" \
       "$PREFIX/share/icons/hicolor/scalable/apps/omarchy-patch-amber.svg"
+# The drawings given to Omarchy's icon sets.
+rm -f "$HOME"/.config/omarchy/icons/{arcade,papercraft}/omarchy-patch.svg.tpl \
+      "$HOME/.config/omarchy/icons/original/omarchy-patch.svg"
+command -v omarchy-theme-set-icons >/dev/null 2>&1 && omarchy-theme-set-icons >/dev/null 2>&1 || true
 # The tray (outside Omarchy): no longer started with the session.
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/omarchy-patch-tray.desktop"
 rm -rf "$PREFIX/share/omarchy-patch/themes"  # only the themes: your library lives beside them

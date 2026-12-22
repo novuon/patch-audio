@@ -35,6 +35,67 @@ pub struct LatencyWatch {
     /// Measured engine-to-ear latency (seconds) per sink, from the
     /// Analyzer's acoustic loop (`~/.config/omarchy-patch/latency.json`).
     measured: Arc<Mutex<HashMap<String, f64>>>,
+    /// Each ALSA sink's status file, and what its driver has handed to the
+    /// hardware but not played (see [`InFlight`]).
+    in_flight: Arc<Mutex<HashMap<String, InFlight>>>,
+}
+
+/// Sound past the device's buffer that PipeWire doesn't count. An ALSA
+/// driver counts a frame out of the buffer once it hands it to the hardware;
+/// over USB it then waits in queued transfers (12 ms on a USB 2.0 DAC,
+/// measured 2026-12-19). PipeWire's driver delay is the buffer alone; ALSA's
+/// own delay has both, and the kernel shows it in the stream's status file.
+struct InFlight {
+    status: PathBuf,
+    read_at: Option<std::time::Instant>,
+    /// Smoothed, in frames (None: never seen playing).
+    frames: Option<f64>,
+}
+
+impl InFlight {
+    fn frames(&mut self) -> f64 {
+        // Ten times a second: 8 µs each, and it swings by a transfer.
+        if self.read_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+            self.read_at = Some(std::time::Instant::now());
+            if let Some(now) =
+                std::fs::read_to_string(&self.status).ok().and_then(|s| in_flight(&s))
+            {
+                let seen = self.frames.get_or_insert(now);
+                *seen += (now - *seen) * 0.1;
+            }
+        }
+        self.frames.unwrap_or(0.0)
+    }
+}
+
+/// Frames handed to the hardware and not played yet, from an ALSA stream's
+/// status; None when it doesn't run.
+fn in_flight(status: &str) -> Option<f64> {
+    let field = |name: &str| -> Option<i64> {
+        status.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim() == name).then(|| v.trim().parse().ok())?
+        })
+    };
+    if !status.contains("RUNNING") {
+        return None;
+    }
+    let queued = field("appl_ptr")? - field("hw_ptr")?;
+    // The pointers wrap after days; a stream that isn't sane counts nothing.
+    let n = field("delay")? - queued;
+    (0..48_000).contains(&n).then_some(n as f64)
+}
+
+/// The kernel's status file of an ALSA sink, from its node's properties.
+fn status_file(props: &serde_json::Value) -> Option<PathBuf> {
+    let number = |k: &str| {
+        let v = &props[k];
+        v.as_u64().or_else(|| v.as_str()?.parse().ok())
+    };
+    let card = number("api.alsa.pcm.card").or_else(|| number("alsa.card"))?;
+    let device = number("alsa.device")?;
+    let sub = number("alsa.subdevice").unwrap_or(0);
+    Some(format!("/proc/asound/card{card}/pcm{device}p/sub{sub}/status").into())
 }
 
 impl LatencyWatch {
@@ -42,6 +103,7 @@ impl LatencyWatch {
         let w = LatencyWatch::default();
         let d = w.devices.clone();
         let m = w.measured.clone();
+        let f = w.in_flight.clone();
         let _ = std::thread::Builder::new()
             .name("patch-latency".into())
             .spawn(move || {
@@ -52,7 +114,7 @@ impl LatencyWatch {
                 // connection PipeWire set up and tore down each time.
                 *m.lock().unwrap() = measured_now();
                 loop {
-                    watch_latencies(&d, &m);
+                    watch_latencies(&d, &m, &f);
                     std::thread::sleep(Duration::from_secs(1));
                 }
             });
@@ -64,11 +126,16 @@ impl LatencyWatch {
         self.measured.lock().unwrap().get(sink).copied()
     }
 
-    /// What a sink reports beyond its buffer (seconds): frames and ns,
-    /// such as a Bluetooth codec's delay. Its quanta are the buffer the
-    /// driver's tracked delay already holds.
+    /// What a sink has beyond its buffer (seconds): the frames and ns it
+    /// reports, such as a Bluetooth codec's delay, and what its driver has
+    /// in flight to the hardware. Its quanta are the buffer the driver's
+    /// tracked delay already holds.
     pub fn beyond_buffer(&self, sink: &str, rate: u32) -> f64 {
-        self.devices
+        let in_flight =
+            self.in_flight.lock().unwrap().get_mut(sink).map_or(0.0, InFlight::frames);
+        in_flight / rate.max(1) as f64
+            + self
+            .devices
             .lock()
             .unwrap()
             .get(sink)
@@ -136,6 +203,7 @@ fn node_latency(info: &serde_json::Value) -> Option<DeviceLatency> {
 fn watch_latencies(
     d: &Arc<Mutex<HashMap<String, DeviceLatency>>>,
     m: &Arc<Mutex<HashMap<String, f64>>>,
+    f: &Arc<Mutex<HashMap<String, InFlight>>>,
 ) {
     let mut cmd = Command::new("pw-dump");
     cmd.args(["-m", "-N"])
@@ -178,6 +246,12 @@ fn watch_latencies(
                     continue;
                 }
                 names.insert(id, name.to_string());
+                if let Some(status) = status_file(props) {
+                    let mut f = f.lock().unwrap();
+                    if f.get(name).is_none_or(|x| x.status != status) {
+                        f.insert(name.into(), InFlight { status, read_at: None, frames: None });
+                    }
+                }
             }
             if let (Some(name), Some(lat)) = (names.get(&id), node_latency(info)) {
                 map.insert(name.clone(), lat);
@@ -273,6 +347,22 @@ pub fn save_trims(trims: &HashMap<String, f64>) -> std::io::Result<()> {
 #[cfg(test)]
 mod device_latency_tests {
     use super::DeviceLatency;
+
+    #[test]
+    fn sound_in_usb_transfers_counts_and_a_stopped_stream_does_not() {
+        let usb = "state: RUNNING\nowner_pid   : 1361\ndelay       : 1056\navail       : 32258\n-----\nhw_ptr      : 64024706\nappl_ptr    : 64025216\n";
+        assert_eq!(super::in_flight(usb), Some(546.0));
+        let onboard = usb.replace(": 1056", ": 510");
+        assert_eq!(super::in_flight(&onboard), Some(0.0));
+        assert_eq!(super::in_flight("closed\n"), None);
+        assert_eq!(super::in_flight(&usb.replace("RUNNING", "PREPARED")), None);
+        let props = serde_json::json!({"api.alsa.pcm.card": 2, "alsa.device": "0", "alsa.subdevice": "0"});
+        assert_eq!(
+            super::status_file(&props),
+            Some("/proc/asound/card2/pcm0p/sub0/status".into())
+        );
+        assert_eq!(super::status_file(&serde_json::json!({})), None);
+    }
 
     #[test]
     fn an_alsa_sink_reports_one_quantum() {

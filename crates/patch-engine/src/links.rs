@@ -480,6 +480,24 @@ pub struct AppStream {
     pub native: bool,
     pub gain: f32,
     pub muted: bool,
+    /// Connected to a sink. A stream that is still opening is listed without
+    /// one, with a placeholder volume (100 % or 0 %) and never muted.
+    pub attached: bool,
+}
+
+/// A new stream whose volume and mute are not known yet. One that already
+/// has a lane stays: a move may leave it without a sink for a moment, and
+/// dropping it would release its lane.
+fn still_opening(st: &AppStream, lanes: &crate::stream_lanes::Lanes) -> bool {
+    st.native && !st.attached && !lanes.assigned.contains_key(&st.key)
+}
+
+/// A stream's own volume and mute that came after its lane was set up from
+/// `taken`: the lane's new gain, and whether to mute it. The lane's gain may
+/// already include the application's remembered fader, so it is scaled.
+fn late_values(taken: (f32, bool), now: (f32, bool), lane: f32) -> (Option<f32>, bool) {
+    let gain = ((now.0 - taken.0).abs() > 0.001 && taken.0 > 0.0).then(|| lane / taken.0 * now.0);
+    (gain, now.1 && !taken.1)
 }
 
 /// Playing application streams, from `pactl -f json`.
@@ -523,6 +541,7 @@ pub fn app_streams() -> Vec<AppStream> {
                     if values.is_empty() { 1.0 } else { (values.iter().sum::<f32>() / values.len() as f32).powi(3) }
                 },
                 muted: v["mute"].as_bool().unwrap_or(false),
+                attached: v["sink"].as_u64() != Some(u32::MAX as u64),
                 index: v["index"].as_u64()? as u32,
                 sink: sinks.get(&v["sink"].as_u64()?).cloned().unwrap_or_default(),
                 app,
@@ -743,11 +762,15 @@ pub struct Links {
     /// Per application, the stream whose settings it keeps (this pass).
     pub stream_representatives: std::collections::BTreeMap<String, String>,
     stream_normalized: HashSet<String>,
+    /// What each new stream's lane took over from it: (volume, muted).
+    stream_taken: std::collections::BTreeMap<String, (f32, bool)>,
     pub stream_arrivals: Vec<(String, String, String)>,
     /// Handovers made lately: (old key, new key, when). Undone when both
     /// streams play (two sources after all, not a reopened one).
     recent_swaps: Vec<(String, String, std::time::Instant)>,
     observe_streams_until: Option<std::time::Instant>,
+    /// New streams still opening at the last pass ([`still_opening`]).
+    opening: std::collections::BTreeSet<String>,
     /// When each stream was first heard (a handover is judged for 2 s after).
     first_heard: std::collections::BTreeMap<String, std::time::Instant>,
     /// Microphone channels in use: channel ("mic-1") → capture source (its
@@ -838,9 +861,11 @@ impl Links {
             stream_profiles: crate::stream_lanes::load_profiles(),
             stream_representatives: Default::default(),
             stream_normalized: Default::default(),
+            stream_taken: Default::default(),
             stream_arrivals: Vec::new(),
             recent_swaps: Vec::new(),
             observe_streams_until: None,
+            opening: Default::default(),
             first_heard: Default::default(),
             mics: Default::default(),
             cue_target: load_cue_target(),
@@ -966,7 +991,24 @@ impl Links {
 
     fn normalize_native(&mut self, st: &AppStream, target: &str) {
         if !target.starts_with("patch.stream-") || self.stream_normalized.contains(&st.key) { return; }
-        let volume = (st.gain - 1.0).abs() < 0.001 || run(&["pactl", "set-sink-input-volume", &st.index.to_string(), "65536"]).is_some();
+        let plain = (st.gain - 1.0).abs() < 0.001;
+        // The server can connect a stream a moment before it applies its
+        // volume and mute: "100 %, not muted" counts from the next pass on.
+        if plain && !st.muted && self.stream_arrivals.iter().any(|(key, ..)| *key == st.key) {
+            self.recheck = self.recheck.max(2);
+            return;
+        }
+        // The lane has the late values before the stream returns to unity.
+        if let Some(taken) = self.stream_taken.get(&st.key).copied()
+            && let Some(p) = &self.params
+            && let Some(c) = p.channel(target.trim_start_matches("patch."))
+        {
+            let (gain, mute) = late_values(taken, (st.gain, st.muted), p.gain_of(c));
+            if let Some(gain) = gain { p.set_gain(c, gain); }
+            if mute { p.set_mute(c, true); }
+            self.stream_taken.insert(st.key.clone(), (st.gain, st.muted));
+        }
+        let volume = plain || run(&["pactl", "set-sink-input-volume", &st.index.to_string(), "65536"]).is_some();
         let mute = !st.muted || run(&["pactl", "set-sink-input-mute", &st.index.to_string(), "0"]).is_some();
         if volume && mute { self.stream_normalized.insert(st.key.clone()); }
         else { self.recheck = self.recheck.max(2); }
@@ -1120,8 +1162,15 @@ impl Links {
         self.browser_helper_candidates = eligible.iter().filter(|s| s.browser_helper_candidate).map(|s| s.key.clone()).collect();
         let before = self.stream_lanes.assigned.clone();
         let released = self.stream_lanes.reconcile(eligible.iter().map(|s| (s.key.clone(), s.label.clone())));
-        self.stream_arrivals = eligible.iter().filter(|st| !self.stream_apps.contains_key(&st.key))
+        // Requests run passes too; only the keeper takes the arrivals, so
+        // those it has not seen yet stay, on the lane they have now.
+        self.stream_arrivals.retain_mut(|(key, _, channel)| {
+            self.stream_lanes.assigned.get(key).map(|now| channel.clone_from(now)).is_some()
+        });
+        let arrived: Vec<_> = eligible.iter()
+            .filter(|st| !self.stream_apps.contains_key(&st.key) && !self.stream_arrivals.iter().any(|(key, ..)| *key == st.key))
             .filter_map(|st| self.stream_lanes.assigned.get(&st.key).map(|ch| (st.key.clone(), st.app.clone(), ch.clone()))).collect();
+        self.stream_arrivals.extend(arrived);
         // A browser can open the replacement before it starts producing
         // audio. That change alone emits no graph event.
         if eligible.iter().any(|arrival| {
@@ -1140,6 +1189,7 @@ impl Links {
         self.stream_labels = eligible.iter().map(|s| (s.key.clone(), s.label.clone())).collect();
         self.stream_apps = eligible.iter().map(|s| (s.key.clone(), s.app.clone())).collect();
         self.stream_normalized.retain(|key| self.stream_lanes.assigned.contains_key(key));
+        self.stream_taken.retain(|key, _| self.stream_lanes.assigned.contains_key(key));
         // A reused lane starts with an empty sink, not the previous caller's
         // queued audio. Its RT filter/FX state is reset by an epoch as well.
         for channel in &released {
@@ -1192,6 +1242,7 @@ impl Links {
                         for b in 0..crate::BUSES { p.set_send(c, b, p.send_of(d, b)); p.set_send_pre(c, b, p.send_pre_of(d, b)); }
                     }
                         *owner = Some(st.key.clone());
+                        self.stream_taken.insert(st.key.clone(), (st.gain, st.muted));
                     }
                 }
             }
@@ -1640,7 +1691,14 @@ impl Links {
             || !self.stream_lanes.assigned.is_empty()
             || !self.deck_lines.is_empty()
         {
-            app_streams()
+            let (opening, streams): (Vec<_>, Vec<_>) =
+                app_streams().into_iter().partition(|st| still_opening(st, &self.stream_lanes));
+            // Its own quick passes once; after that its connection is a
+            // graph event, so a stream that never connects costs nothing.
+            let opening = opening.into_iter().map(|st| st.key).collect();
+            if !self.opening.is_superset(&opening) { self.recheck = self.recheck.max(2); }
+            self.opening = opening;
+            streams
         } else {
             Vec::new()
         };
@@ -1843,6 +1901,10 @@ impl Links {
                 p.channel(c)
                     .is_some_and(|i| p.input_monitor[i].load(std::sync::atomic::Ordering::Relaxed))
             });
+            let listening = self
+                .params
+                .as_ref()
+                .is_some_and(|p| p.channel(c).is_some_and(|i| p.listening_to(i)));
             let capture = capture_active
                 && self
                     .params
@@ -1858,7 +1920,7 @@ impl Links {
                         .map(|sink| remote_links(&sink, c))
                         .unwrap_or_default()
                 }
-                Some(src) if monitor || capture => mic_links(&output_ports(src), c),
+                Some(src) if monitor || capture || listening => mic_links(&output_ports(src), c),
                 _ => vec![],
             };
             let into = format!("{ENGINE}:in_{c}_");
@@ -2170,6 +2232,35 @@ fn save_cue_target(sink: Option<&str>) {
 #[cfg(test)]
 mod volume_tests {
     use super::*;
+
+    /// A muted tab opened audible, a quiet one at 100 %: the lane copied the
+    /// placeholder volume of a stream that was still opening.
+    #[test]
+    fn a_new_stream_waits_for_its_own_volume() {
+        let mut st = AppStream {
+            index: 298, sink: String::new(), app: "Chromium".into(), key: "stream:298:1:2".into(),
+            label: "Chromium".into(), browser_helper_candidate: false, native: true,
+            gain: 1.0, muted: false, attached: false,
+        };
+        let mut lanes = crate::stream_lanes::Lanes::default();
+        assert!(still_opening(&st, &lanes), "no lane from placeholder values");
+        st.attached = true;
+        assert!(!still_opening(&st, &lanes));
+        // Mid-move, a stream with a lane keeps it.
+        lanes.reconcile([(st.key.clone(), st.label.clone())].into_iter());
+        st.attached = false;
+        assert!(!still_opening(&st, &lanes));
+    }
+
+    #[test]
+    fn a_volume_that_comes_late_still_reaches_the_lane() {
+        // Same values as the lane took: nothing to do.
+        assert_eq!(late_values((0.125, true), (0.125, true), 0.125), (None, false));
+        // Placeholder first, then the stream's own mute or volume; the
+        // application's remembered fader (0.5) stays in.
+        assert_eq!(late_values((1.0, false), (1.0, true), 1.0), (None, true));
+        assert_eq!(late_values((1.0, false), (0.125, false), 0.5), (Some(0.0625), false));
+    }
 
     #[test]
     fn new_stream_waits_for_both_sides_of_the_correct_strip() {

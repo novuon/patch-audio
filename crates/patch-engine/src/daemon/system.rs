@@ -340,6 +340,7 @@ pub(super) fn keeper(s: Arc<Shared>) {
                     }
                 }
                 states.retain(|key, _| !key.starts_with("app:stream:") || live.contains(key.trim_start_matches("app:")));
+                let arrived = !arrivals.is_empty();
                 for (key, app, channel) in arrivals {
                     let target = format!("app:{key}");
                     let state = states.get(&target).or_else(|| explicit_apps.contains_key(&app).then(|| states.get(&format!("app:{app}"))).flatten())
@@ -348,6 +349,10 @@ pub(super) fn keeper(s: Arc<Shared>) {
                     if let Some(c) = s.params.channel(&channel) && let Ok(_owner) = s.params.stream_owner(c, &key) { s.params.channel_eq[c].set(&state); }
                     states.insert(target, state);
                 }
+                // A successor engine reads these. Without a stream's own
+                // entry (flat too) it took the EQ its application was last
+                // heard with: one tab's EQ went to every tab.
+                if arrived { save_eq(&states); }
             }
             if !eq8_changes.is_empty() {
                 let mut links = s.links.lock().unwrap();

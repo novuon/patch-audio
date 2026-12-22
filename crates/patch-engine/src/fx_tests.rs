@@ -420,6 +420,37 @@ fn tremolo_is_loud_on_the_beat() {
 }
 
 #[test]
+fn flanger_keeps_the_level_and_the_kick() {
+    // A blend's flanger (16 beats, 0.35) once took 5 dB off the whole mix
+    // until it went off. Measured over one sweep, after the fade-in.
+    let n = RATE as usize * 9;
+    let mut seed = 1u32;
+    let noise: Vec<f32> = (0..n)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as f32 / u32::MAX as f32 - 0.5) * 0.4
+        })
+        .collect();
+    for (name, input) in [
+        ("music", noise),
+        ("kick", sine(55.0, 0.4, n)),
+        ("bass", sine(100.0, 0.4, n)),
+    ] {
+        for depth in [0.0, 0.35, 0.7, 1.0] {
+            let out = run(&mut Fx::new(), set(Kind::Flanger, true, 16.0, depth), beat_120(), &input);
+            let from = RATE as usize;
+            // Half-second windows: no moment of the sweep sinks either.
+            for (a, b) in out[from..].chunks(RATE as usize / 2).zip(input[from..].chunks(RATE as usize / 2)) {
+                let db = 20.0 * (rms(a) / rms(b)).log10();
+                assert!(db.abs() < 3.0, "{name} at depth {depth}: {db:.1} dB");
+            }
+            let db = 20.0 * (rms(&out[from..]) / rms(&input[from..])).log10();
+            assert!(db.abs() < 2.5, "{name} at depth {depth}: {db:.1} dB over the sweep");
+        }
+    }
+}
+
+#[test]
 fn pan_swings_with_constant_power() {
     let mut fx = Fx::new();
     let x = vec![0.5f32; 48_000];

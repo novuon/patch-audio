@@ -305,7 +305,9 @@ else:
             output.setnchannels(2)
             output.setsampwidth(2)
             output.setframerate(48000)
-            output.writeframes(b"\0\0\0\0" * 24000)
+            # mpv 0.42 closes its socket up to 0.4 s before a sound ends (it
+            # still plays in full): half a second was hardly ever seen.
+            output.writeframes(b"\0\0\0\0" * 72000)
         def carts():
             return json.loads(cli("player", "cart", "status"))
         cli("player", "cart", "set", "1", str(audio), "Bed")

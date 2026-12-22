@@ -78,6 +78,14 @@ fn sends_of(v: &Value) -> Option<[patch_model::audio::Send; 4]> {
     })
 }
 
+/// Levels read ahead, as last shown (linear, before the faders for decks).
+#[derive(Clone, Copy, Default)]
+struct AheadShown {
+    deck: [[f32; 2]; 4],
+    dj: [f32; 2],
+    out: [f32; 2],
+}
+
 #[derive(Clone)]
 pub struct Snap {
     pub vu: [f32; 2],
@@ -144,7 +152,23 @@ pub struct EngineFeed {
     /// The stamp of the block `deck_heads` came from, and the delay to the
     /// ear it was shown with: the playhead moves on from there per frame.
     heads_nsec: u64,
-    last_delay: u64,
+    /// Engine block to ear minus the time a drawn frame takes to show, ns:
+    /// negative when the screen is the slower one (what is drawn now is
+    /// seen when later sound is heard). Set with every `take_due`.
+    pub head_delay: i64,
+    /// The decks' levels ahead of the sound, which the engine reads from
+    /// what they have rendered (`patch_engine::shm::Ahead`).
+    ahead: VecDeque<patch_engine::shm::Ahead>,
+    ahead_seq: u64,
+    ahead_snaps: VecDeque<(u64, [f32; 2], Vec<f32>)>,
+    /// Ask the engine for them (with the status, once a second).
+    ahead_wanted: bool,
+    /// The newest chunk shown, and what was shown of it: kept while no
+    /// newer one is due.
+    ahead_until: u64,
+    ahead_shown: AheadShown,
+    /// The fader gains of the newest block.
+    last_gain: Vec<[f32; 2]>,
     /// Per deck: its position moved with the last block (playing).
     heads_moving: Vec<bool>,
     /// Last raw peaks keep a meter frame stable when the UI asks between
@@ -402,7 +426,7 @@ impl EngineFeed {
         if !f.send_writes(&mut self.writes) { return; }
         if status_due {
             self.last_status = Some(Instant::now());
-            f.send("status", json!({"op": "status"}));
+            f.send("status", json!({"op": "status", "ahead": self.ahead_wanted}));
         }
         if !shared {
             f.send(
@@ -429,6 +453,9 @@ impl EngineFeed {
             self.shm = patch_engine::shm::Reader::open();
             // A new ring: its block numbers start again.
             self.shm_seq = 0;
+            self.ahead_seq = 0;
+            self.ahead.clear();
+            self.ahead_snaps.clear();
         }
         let Some(r) = self.shm.as_ref() else {
             return false;
@@ -436,6 +463,23 @@ impl EngineFeed {
         let Some(state) = r.now() else { return false };
         let (newest, blocks) = r.blocks_since(self.shm_seq);
         self.shm_seq = newest;
+        let (newest, ahead) = r.ahead_since(self.ahead_seq);
+        self.ahead_seq = newest;
+        self.ahead.extend(ahead);
+        if state.ahead_nsec > self.ahead_snaps.back().map_or(0, |s| s.0) {
+            let bands = (state.bands as usize).min(patch_engine::shm::BANDS);
+            self.ahead_snaps.push_back((
+                state.ahead_nsec,
+                state.ahead_vu,
+                state.ahead_spectrum[..bands].to_vec(),
+            ));
+        }
+        while self.ahead.len() > 2 * patch_engine::shm::AHEAD_SLOTS {
+            self.ahead.pop_front();
+        }
+        while self.ahead_snaps.len() > 64 {
+            self.ahead_snaps.pop_front();
+        }
         let now = patch_engine::now_ns();
         self.dj_mixer = Some((state.xfader, state.faders));
         self.dj_eq = Some(state.eq);
@@ -522,8 +566,8 @@ impl EngineFeed {
                     for key in ["db", "pre"] { if let Some(value) = request.get(key) { send[key] = value.clone(); } }
                 }
             }
-            for (operation, from, to) in [("master", "db", "master_db"), ("master", "mute", "master_mute")] {
-                if op == operation && let Some(value) = request.get(from) { status[to] = value.clone(); }
+            if op == "master" && let Some(mute) = request.get("mute") {
+                status["master_mute"] = mute.clone();
             }
             if op == "solo" && channel == "dj" { status["dj_group"]["solo"] = request["solo"].clone(); }
             if op == "dj_group" {
@@ -810,12 +854,18 @@ impl EngineFeed {
         }
     }
 
-    /// The decks' playheads as heard now: the newest shown block's, moved
-    /// on at each deck's speed for the time since (at most 50 ms), so the
-    /// waveforms glide instead of stepping a block (21 ms) at a time.
+    /// The decks' playheads as heard when a frame drawn now is seen: the
+    /// newest shown block's, moved on at each deck's speed for the time
+    /// since (at most 50 ms past the screen's own time), so the waveforms
+    /// glide instead of stepping a block (21 ms) at a time.
     pub fn heads_now(&self) -> Vec<Option<(f64, f64)>> {
-        let due = patch_engine::now_ns().saturating_sub(self.last_delay);
-        let dt = (due.saturating_sub(self.heads_nsec) as f64 / 1e9).min(0.05);
+        self.heads_at(patch_engine::now_ns())
+    }
+
+    fn heads_at(&self, now: u64) -> Vec<Option<(f64, f64)>> {
+        let since = now as i64 - self.heads_nsec as i64 - self.head_delay;
+        let most = 0.05 + (-self.head_delay).max(0) as f64 / 1e9;
+        let dt = (since as f64 / 1e9).clamp(-0.05, most);
         self.deck_heads
             .iter()
             .enumerate()
@@ -832,10 +882,23 @@ impl EngineFeed {
     }
 
     /// Peaks of every block that came due since the previous call: per
-    /// channel and of the program. `delay_ns` is the path to the ear.
-    pub fn take_due(&mut self, delay_ns: u64) -> (Vec<[f32; 2]>, [f32; 2]) {
-        let due = patch_engine::now_ns().saturating_sub(delay_ns);
-        self.last_delay = delay_ns;
+    /// channel and of the program. `delay_ns` is the path to the ear less
+    /// the screen's; below zero (the screen is slower) every block is due
+    /// at once, and the decks' levels come from what the engine read ahead.
+    pub fn take_due(&mut self, delay_ns: i64) -> (Vec<[f32; 2]>, [f32; 2]) {
+        self.take_at(patch_engine::now_ns(), delay_ns)
+    }
+
+    fn take_at(&mut self, now: u64, delay_ns: i64) -> (Vec<[f32; 2]>, [f32; 2]) {
+        let due = now.saturating_add_signed(-delay_ns);
+        self.ahead_wanted = delay_ns < 0;
+        let ahead = self.ahead_ok(due);
+        let decks: [Option<usize>; 4] = ["deck-a", "deck-b", "deck-c", "deck-d"]
+            .map(|d| self.channels.iter().position(|c| c == d));
+        // Channels whose VU runs on the levels read ahead.
+        let runs_ahead = |i: usize| {
+            decks.iter().enumerate().any(|(d, c)| *c == Some(i) && ahead & 1 << d != 0)
+        };
         let n = self.channels.len();
         self.last_ch.resize(n, [SILENCE_DB; 2]);
         let mut ch = self.last_ch.clone();
@@ -885,6 +948,8 @@ impl EngineFeed {
             }
             if b.dj[0] > -900.0 {
                 self.has_dj = true;
+            }
+            if b.dj[0] > -900.0 && ahead & patch_engine::shm::AHEAD_BOOTH == 0 {
                 self.dj_vu[0].step(b.dj_abs[0] as f64, b.secs);
                 self.dj_vu[1].step(b.dj_abs[1] as f64, b.secs);
             }
@@ -892,12 +957,16 @@ impl EngineFeed {
                 self.has_abs = true;
                 self.ch_vu.resize_with(n, Default::default);
                 for (i, (vu, a)) in self.ch_vu.iter_mut().zip(&b.abs).enumerate() {
+                    if runs_ahead(i) {
+                        continue;
+                    }
                     let g = b.gain.get(i).copied().unwrap_or([1.0; 2]);
                     vu[0].step((a[0] * g[0]) as f64, b.secs);
                     vu[1].step((a[1] * g[1]) as f64, b.secs);
                 }
             }
             newest = b.nsec;
+            self.last_gain.clone_from(&b.gain);
             self.heads_moving = b
                 .decks
                 .iter()
@@ -914,7 +983,10 @@ impl EngineFeed {
             self.heads_nsec = b.nsec;
         }
         self.shown_until = newest;
-        if has_new_block {
+        if ahead != 0 {
+            self.show_ahead(due, ahead, &decks, &mut ch, &mut input, &mut dj, &mut out);
+        }
+        if has_new_block || ahead & patch_engine::shm::AHEAD_BOOTH != 0 {
             self.peaks.dj = dj;
             self.peaks.buses = bus;
         }
@@ -922,6 +994,70 @@ impl EngineFeed {
         self.last_ch.clone_from(&ch);
         self.peaks.out = out;
         (ch, out)
+    }
+
+    /// Which levels the chunks read ahead give at `due` (their `ok` bits):
+    /// none when the newest due one is no later than the blocks that came.
+    fn ahead_ok(&self, due: u64) -> u32 {
+        let Some(a) = self.ahead.iter().rev().find(|a| a.nsec <= due) else { return 0 };
+        let live = self.blocks.back().map_or(0, |b| b.nsec);
+        if a.nsec > live && due - a.nsec < 60_000_000 { a.ok } else { 0 }
+    }
+
+    /// The decks' levels (and, as `ok` says, the DJ Booth's and the
+    /// program's) from the chunks read ahead that are due by `due`, in
+    /// place of the live ones.
+    #[allow(clippy::too_many_arguments)]
+    fn show_ahead(
+        &mut self,
+        due: u64,
+        ok: u32,
+        decks: &[Option<usize>; 4],
+        ch: &mut [[f32; 2]],
+        input: &mut [[f32; 2]],
+        dj: &mut [f32; 2],
+        out: &mut [f32; 2],
+    ) {
+        let mut seen: Option<AheadShown> = None;
+        let max = |a: &mut [f32; 2], b: [f32; 2]| *a = [a[0].max(b[0]), a[1].max(b[1])];
+        let gain = |c: usize| self.last_gain.get(c).copied().unwrap_or([1.0; 2]);
+        for a in self.ahead.iter().filter(|a| a.nsec > self.ahead_until && a.nsec <= due) {
+            let s = seen.get_or_insert_default();
+            let secs = a.frames as f64 / a.rate.max(1) as f64;
+            for (d, c) in decks.iter().enumerate() {
+                let Some(c) = c.filter(|_| ok & a.ok & 1 << d != 0) else { continue };
+                max(&mut s.deck[d], a.deck_peak[d]);
+                if let Some(vu) = self.ch_vu.get_mut(c) {
+                    vu[0].step((a.deck_abs[d][0] * gain(c)[0]) as f64, secs);
+                    vu[1].step((a.deck_abs[d][1] * gain(c)[1]) as f64, secs);
+                }
+            }
+            max(&mut s.dj, a.dj_peak);
+            max(&mut s.out, a.out_peak);
+            if ok & patch_engine::shm::AHEAD_BOOTH != 0 {
+                self.dj_vu[0].step(a.dj_abs[0] as f64, secs);
+                self.dj_vu[1].step(a.dj_abs[1] as f64, secs);
+            }
+        }
+        if let Some(s) = seen {
+            self.ahead_shown = s;
+            self.ahead_until =
+                self.ahead.iter().rev().find(|a| a.nsec <= due).map_or(0, |a| a.nsec);
+        }
+        let s = self.ahead_shown;
+        let db = |p: [f32; 2]| p.map(|x| patch_engine::linear_to_db(x).max(SILENCE_DB));
+        for (d, c) in decks.iter().enumerate() {
+            let Some(c) = c.filter(|c| ok & 1 << d != 0 && *c < ch.len()) else { continue };
+            let g = gain(c);
+            input[c] = db(s.deck[d]);
+            ch[c] = db([s.deck[d][0] * g[0], s.deck[d][1] * g[1]]);
+        }
+        if ok & patch_engine::shm::AHEAD_BOOTH != 0 {
+            *dj = db(s.dj);
+        }
+        if ok & patch_engine::shm::AHEAD_PROGRAM != 0 {
+            *out = db(s.out);
+        }
     }
 
     /// The DJ Booth's VU (L, R), after `take_due`; None from an engine
@@ -945,14 +1081,19 @@ impl EngineFeed {
         Some([v[0].reading() as f32, v[1].reading() as f32])
     }
 
-    /// Analysis as it was `delay_ns` ago.
-    pub fn snap_due(&self, delay_ns: u64) -> Option<&Snap> {
-        let due = patch_engine::now_ns().saturating_sub(delay_ns);
-        self.snaps
-            .iter()
-            .rev()
-            .find(|(t, _)| *t <= due)
-            .map(|(_, s)| s)
+    /// Analysis as it was `delay_ns` ago; with a delay below zero, the
+    /// program's VU and spectrum as read ahead, when they are known.
+    pub fn snap_due(&self, delay_ns: i64) -> Option<Snap> {
+        let due = patch_engine::now_ns().saturating_add_signed(-delay_ns);
+        let mut snap = self.snaps.iter().rev().find(|(t, _)| *t <= due)?.1.clone();
+        if self.ahead_ok(due) & patch_engine::shm::AHEAD_PROGRAM != 0
+            && let Some((t, vu, spectrum)) = self.ahead_snaps.iter().rev().find(|s| s.0 <= due)
+            && due - t < 60_000_000
+        {
+            snap.vu = *vu;
+            snap.spectrum.clone_from(spectrum);
+        }
+        Some(snap)
     }
 
     pub fn channel(&self, name: &str) -> Option<usize> {
@@ -1185,18 +1326,9 @@ impl EngineFeed {
         Ok(())
     }
 
-    /// The Patch mix's fader and mute. The fader queues (a drag never
-    /// waits); the mute click rides the same queue.
-    pub fn set_master(&mut self, db: Option<f32>, mute: Option<bool>) -> Result<(), String> {
-        if let Some(d) = db {
-            self.post("master:gain".into(), json!({"op": "master", "db": d}));
-            self.master.0 = d;
-        }
-        if let Some(m) = mute {
-            self.post("master:mute".into(), json!({"op": "master", "mute": m}));
-            self.master.1 = m;
-        }
-        Ok(())
+    pub fn set_master_mute(&mut self, mute: bool) {
+        self.post("master:mute".into(), json!({"op": "master", "mute": mute}));
+        self.master.1 = mute;
     }
 
     /// Send one deck to or from the separate headphone cue mix.
@@ -1285,6 +1417,53 @@ mod tests {
         feed.blocks.push_back(block(2, vec![[SILENCE_DB; 2]; 4]));
         feed.take_due(0);
         assert_eq!(feed.input_ch, vec![[SILENCE_DB; 2]; 4], "a new silent block must not inherit an old maximum");
+    }
+
+    /// A screen slower than the sound: the playheads are those of the
+    /// moment the frame is seen, and the decks' levels those read ahead.
+    #[test]
+    fn a_slow_screen_shows_what_will_be_heard() {
+        const MS: u64 = 1_000_000;
+        let mut feed = EngineFeed { channels: vec!["bus".into(), "deck-a".into()], ..Default::default() };
+        let block = |nsec, pos| Block {
+            nsec, ch: vec![[-20.0; 2], [-30.0; 2]], out: [-30.0; 2], abs: vec![[0.0; 2]; 2],
+            gain: vec![[1.0; 2], [0.5; 2]], secs: 256.0 / 48000.0,
+            decks: vec![Some((pos, 1.0))], loads: vec![1],
+            dj: [-30.0; 2], dj_abs: [0.0; 2], bus: [[SILENCE_DB; 2]; 4],
+        };
+        feed.blocks.push_back(block(1000 * MS, 10.0));
+        feed.blocks.push_back(block(1005 * MS, 10.005));
+        for (at, level) in [(1010, 0.1), (1030, 0.5), (1040, 1.0)] {
+            feed.ahead.push_back(patch_engine::shm::Ahead {
+                nsec: at * MS, rate: 48_000, frames: 128,
+                ok: 1 | patch_engine::shm::AHEAD_BOOTH,
+                deck_peak: [[level; 2]; 4], dj_peak: [level; 2],
+                ..Default::default()
+            });
+        }
+        feed.head_delay = -(20 * MS as i64);
+        let (ch, out) = feed.take_at(1006 * MS, -(28 * MS as i64));
+        assert!(feed.ahead_wanted);
+        // Due at 1034 ms: the 0.5 chunk, not yet the 1.0.
+        assert!((feed.input_ch[1][0] + 6.02).abs() < 0.01, "{:?}", feed.input_ch);
+        assert!((ch[1][0] + 12.04).abs() < 0.01, "after the fader");
+        assert!((feed.peaks.dj[0] + 6.02).abs() < 0.01);
+        assert_eq!(ch[0], [-20.0; 2], "other channels: live");
+        assert_eq!(out, [-30.0; 2], "the program was not known ahead: live");
+        let head = feed.heads_at(1006 * MS)[0].unwrap().0;
+        assert!((head - 10.026).abs() < 1e-6, "seen 20 ms later: {head}");
+        // Between chunks the level stays; a chunk that comes due is shown.
+        let (ch, _) = feed.take_at(1007 * MS, -(28 * MS as i64));
+        assert!((ch[1][0] + 12.04).abs() < 0.01);
+        feed.take_at(1013 * MS, -(28 * MS as i64));
+        assert!(feed.input_ch[1][0].abs() < 0.01);
+        // The engine stops reading ahead (a jump): the live level again.
+        feed.blocks.push_back(block(1200 * MS, 10.2));
+        feed.take_at(1201 * MS, -(28 * MS as i64));
+        assert_eq!(feed.input_ch[1], [-30.0; 2]);
+        // A slow output (Bluetooth): nothing ahead, as it always was.
+        feed.take_at(1210 * MS, 150 * MS as i64);
+        assert!(!feed.ahead_wanted);
     }
 
     /// A drag posts a value per pointer move: the queue keeps one write

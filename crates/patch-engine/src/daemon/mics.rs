@@ -257,7 +257,12 @@ pub(super) fn keep_system_mic(s: &Shared, held: &mut DefaultHeld, owns_input: bo
 }
 
 pub(super) fn save_mics(map: &std::collections::BTreeMap<String, MicSetup>) {
-    if let Ok(t) = serde_json::to_string_pretty(map) {
+    // A microphone an agent opened is never the saved setting.
+    let mut map = map.clone();
+    for (mic, m) in &mut map {
+        m.monitor &= !agent_hold::in_mix_for_agent(mic);
+    }
+    if let Ok(t) = serde_json::to_string_pretty(&map) {
         let _ = std::fs::create_dir_all(crate::session::state_dir());
         let _ = std::fs::write(mics_path(), t);
     }

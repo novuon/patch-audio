@@ -35,6 +35,8 @@ pub(super) struct Preview {
     pub fit_for: Option<(i64, Vec<String>)>,
     pub fit_title: String,
     pub fits: Vec<PrepFit>,
+    /// Drawn line by line (Blueprint): made again when the style changes.
+    pub lines: bool,
 }
 
 /// What mixing two tracks depends on: key, tempo, energy (0…1, the body
@@ -160,6 +162,7 @@ impl AudioApp {
         let mut p = Preview {
             url: item.url.clone(),
             title: item.title.clone(),
+            lines: crate::overview::lines(),
             ..Default::default()
         };
         let a = analysis_of(&item.url);
@@ -211,8 +214,8 @@ impl AudioApp {
             }
             let wave: Vec<[f32; 2]> = a.waveform.iter().map(|w| [w[0] as f32 / 255.0, w[1] as f32 / 255.0]).collect();
             if !wave.is_empty() {
-                p.rest = slint::Image::from_rgba8(crate::overview::render(&wave, [255; 4]));
-                p.played = slint::Image::from_rgba8(crate::overview::render(&wave, [255; 4]));
+                p.rest = slint::Image::from_rgba8(crate::overview::render_styled(&wave, [255; 4]));
+                p.played = slint::Image::from_rgba8(crate::overview::render_styled(&wave, [255; 4]));
             }
         }
         p.meta = meta.join(" · ");
@@ -482,7 +485,7 @@ impl AudioApp {
         self.push_hud(d, view, snap.as_ref(), &p);
         drop(p);
         let target = self.set_target();
-        let cursor_url = view.urls.borrow().get(view.cursor.get()).cloned();
+        let cursor_url = view.rows.borrow().get(view.cursor.get()).map(|r| r.url.clone());
         match target {
             Some(id) => {
                 let order = self.lib_set_order.borrow();
@@ -526,7 +529,7 @@ impl AudioApp {
                 };
                 {
                     let mut h = self.hud_idle.borrow_mut();
-                    if h.url != item.url {
+                    if h.url != item.url || h.lines != crate::overview::lines() {
                         *h = Self::preview_of(&item);
                     }
                     self.prep_fits(&mut h);
@@ -961,8 +964,8 @@ fn mock_preview() -> Preview {
         cue: 1,
         duration: dur,
         meta: "Oda Vei · Deep House · 1998 (this release 2024) · 125.5 BPM · 9A · -8.1 LUFS · 6:24".into(),
-        rest: slint::Image::from_rgba8(crate::overview::render(&wave, [255; 4])),
-        played: slint::Image::from_rgba8(crate::overview::render(&wave, [255; 4])),
+        rest: slint::Image::from_rgba8(crate::overview::render_styled(&wave, [255; 4])),
+        played: slint::Image::from_rgba8(crate::overview::render_styled(&wave, [255; 4])),
         parts_view: parts
             .iter()
             .map(|(w, a, b)| TrackPart {

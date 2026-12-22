@@ -37,6 +37,7 @@ Patch’s main pink/red accent in Patch Dark is **`#F0243B`** (RGB **240, 36, 59
 12. [Solve common problems](#12-solve-common-problems)
 13. [Find more help](#13-find-more-help)
 14. [Keyboard reference](#14-keyboard-reference)
+15. [Let an AI agent control Patch](#15-let-an-ai-agent-control-patch)
 
 ## 1. Open Patch and choose a workspace
 
@@ -147,6 +148,25 @@ Use **Router** to inspect connections. Routing means choosing a sound's source
 and destination; Mixer sets how much of that sound you hear. With Patch managing
 system audio, application sound continues through Patch even when a physical
 output is selected in the bar.
+
+The **Graph** reads from left to right: sources, channels, the mix and the
+outputs. A line's colour shows what it carries (DJ, apps, voice, main or cue),
+and the thin line in each block shows its level. Select a block to see its whole
+path, its connections and its volume at the bottom of the window.
+
+* **Connect:** drag from a block's connector to another block. Blocks that
+  cannot take the sound fade while you drag. From the keyboard, select a block
+  and press **c** for the list of places it can go.
+* **Disconnect:** click a connection and press **Delete**, or use the
+  **×** on it. A connection marked **fixed** is part of Patch and
+  stays.
+* **Undo:** press **u** to take back the last connection change.
+* **Matrix** (**2**) shows the same connections as a grid: click a cell to
+  connect or disconnect.
+* **MIDI** (**3**) connects MIDI devices and programs to each other.
+* **L / R** (**s**) shows left and right separately.
+* **+ Virtual device** makes an extra output or input that other programs can
+  choose, or removes one you made.
 
 ### Main output and headphone cue
 
@@ -443,6 +463,20 @@ send (mix-minus), so the people in the call never hear themselves.
 If Patch warns about a loop, use a different browser for the session that records AUX 1.
 
 
+### Turn the music down while you talk
+
+Ducking turns everything except the microphones down while you speak, and back
+up about a second after. The faders do not move.
+
+1. Put on headphones and unmute the microphone in **Mic**.
+2. In a terminal, run `omarchy-patch duck on`. It listens to Mic 1;
+   `omarchy-patch duck on mic-2 20` uses Mic 2 and turns the music 20 dB down.
+3. To stop, run `omarchy-patch duck off`.
+
+The microphone stays open while ducking is on. See [Ducking](mcp.md#ducking).
+
+### Monitoring and voice processing
+
 Speaker monitoring is a separate choice, **Monitor in main mix**. Leave it off
 unless you want to hear the microphone through Main. Turning down the speaker
 volume does not turn down Patch Input's capture mix.
@@ -643,6 +677,7 @@ Follow [Controller setup](controllers-workflow.md) for mapping and device checks
 | Broadcasting | [Broadcast](broadcast.md) |
 | Live coding | [Tidal](tidal.md) |
 | Sequencing | [Sequencer](sequencer.md) |
+| Control by an AI agent (Claude Code, Codex), ducking | [MCP server](mcp.md) |
 
 Run `omarchy-patch help` for the command-line reference. For window shortcuts,
 use that window's help (**?**) or the keyboard reference below rather than
@@ -716,9 +751,15 @@ and D have no letter: open them from the controller or their Unit.
 
 | Key | Does |
 |---|---|
-| drag ▸ | patch |
+| drag ▸ | connect |
+| c | connect to… |
+| del | disconnect |
+| u | undo |
 | ←↑↓→ | move |
+| space | mute |
 | enter | inspect |
+| 1–3 | Graph · Matrix · MIDI |
+| s | stereo · left and right |
 | r | through Patch |
 
 **Mixer**
@@ -955,3 +996,26 @@ and D have no letter: open them from the controller or their Unit.
 | enter | go live / stop |
 | esc | stop |
 <!-- keys:end -->
+
+## 15. Let an AI agent control Patch
+
+An AI agent such as Claude Code or Codex can see what Patch is doing and
+control it: levels, sends, ducking, recording and the Auto Mix.
+
+1. Add Patch to your agent, once:
+   `claude mcp add --scope user patch -- omarchy-patch mcp` for Claude Code, or
+   `codex mcp add patch -- omarchy-patch mcp` for Codex.
+2. Start a new session of the agent, with Patch running.
+3. Ask: "What is Patch doing right now?" Then try: "Send Chromium to AUX 1,
+   duck the music when I talk, and record it."
+
+**Patch asks you on your screen before an agent opens a microphone.** While it
+is open, a notice with **Close microphone** stays on screen, and the microphone
+closes when the agent quits. An agent can't unmute a microphone, go live or
+delete anything.
+
+The Claude app on your phone can control Patch too, without the microphone. It
+needs some setup: see [The Claude app on your phone](mcp.md#the-claude-app-on-your-phone).
+
+See [MCP server](mcp.md) for a test to follow step by step, everything an agent
+can do, and the safety rules.

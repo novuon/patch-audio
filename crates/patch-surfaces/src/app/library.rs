@@ -7,7 +7,7 @@ impl AudioApp {
         &self.decks[Self::deck_index(id)]
     }
 
-    pub(super) fn visible_library(&self, filter: &str) -> Vec<LibraryItem> {
+    pub(super) fn visible_library(&self, filter: &str) -> Vec<Arc<LibraryItem>> {
         let f = filter.to_lowercase();
         self.library
             .borrow()
@@ -22,8 +22,12 @@ impl AudioApp {
 
     /// The Library's rows: search, place, collection, analysis standing, and
     /// the smart filters (what the cursor and Load buttons index).
-    pub(super) fn visible_library_for(&self, view: &LibView) -> Vec<LibraryItem> {
-        let mut rows = self.library_rows(view);
+    pub(super) fn visible_library_for(&self, view: &LibView) -> Vec<Arc<LibraryItem>> {
+        self.narrow(view, self.library_rows(view))
+    }
+
+    /// `library_rows` through the standing and smart filters, and sorted.
+    fn narrow(&self, view: &LibView, mut rows: Vec<Arc<LibraryItem>>) -> Vec<Arc<LibraryItem>> {
         let want = view.state.borrow().clone();
         let played = view.played.borrow().clone();
         let fits_only = view.fits_only.get();
@@ -133,13 +137,12 @@ impl AudioApp {
 
     /// The highlighted track, from the rows the window shows (no filtering
     /// of the whole library).
-    pub(super) fn cursor_item(&self, view: &LibView) -> Option<LibraryItem> {
-        let url = view.urls.borrow().get(view.cursor.get()).cloned()?;
-        self.library.borrow().iter().find(|i| i.url == url).cloned()
+    pub(super) fn cursor_item(&self, view: &LibView) -> Option<Arc<LibraryItem>> {
+        view.rows.borrow().get(view.cursor.get()).cloned()
     }
 
     /// Search and collection only (the status filter's counts).
-    pub(super) fn library_rows(&self, view: &LibView) -> Vec<LibraryItem> {
+    pub(super) fn library_rows(&self, view: &LibView) -> Vec<Arc<LibraryItem>> {
         let mut rows = self.visible_library(&view.filter.borrow());
         if let Some(collection) = view.collection_view.get() {
             let members = self.lib_members.borrow();
@@ -163,11 +166,24 @@ impl AudioApp {
     }
 
     /// The rows in view into the window's model (in place: only changed
-    /// rows are touched), from `first` for `shown` rows.
+    /// rows are touched), from `first` for `shown` rows. Only these are
+    /// made: every row of 19,000 at each library write held the UI thread
+    /// for 50 ms, and the decks' waveforms with it.
     pub(super) fn fill_library_slice(&self, view: &LibView) {
-        let all = view.all.borrow();
+        let all = view.rows.borrow();
         let first = view.first.get().min(all.len());
-        let rows = &all[first..(first + view.shown.get()).min(all.len())];
+        let last = first.saturating_add(view.shown.get()).min(all.len());
+        let reference = self.playing_reference();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let source_pairs = self.source_pairs();
+        let source_refs: Vec<(&str, &str)> = source_pairs
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_str()))
+            .collect();
+        let cur = view.cursor.get();
+        let rows: Vec<LibItem> = (first..last)
+            .map(|i| self.library_row(&all[i], i == cur, reference.as_ref(), &source_refs, &home))
+            .collect();
         if view.model.row_count() == rows.len() {
             for (i, r) in rows.iter().enumerate() {
                 if view.model.row_data(i).as_ref() != Some(r) {
@@ -175,7 +191,7 @@ impl AudioApp {
                 }
             }
         } else {
-            view.model.set_vec(rows.to_vec());
+            view.model.set_vec(rows);
         }
         if let Some(w) = view.window.upgrade() {
             w.global::<DjState>().set_lib_first(first as i32);
@@ -416,6 +432,26 @@ impl AudioApp {
             .filter_map(|v| v.upgrade())
             .collect();
         for v in views {
+            // Out of sight (another workspace): when it is next seen.
+            let seen = v.window.upgrade().is_none_or(|w| self.in_sight(&w));
+            if seen {
+                self.rebuild_library(&v);
+            } else {
+                v.stale.set(true);
+            }
+        }
+    }
+
+    /// Libraries whose rows changed while out of sight, now seen again.
+    pub(super) fn refresh_libraries_seen(&self) {
+        let due: Vec<Rc<LibView>> = self
+            .lib_views
+            .borrow()
+            .iter()
+            .filter_map(|v| v.upgrade())
+            .filter(|v| v.stale.get() && v.window.upgrade().is_some_and(|w| self.in_sight(&w)))
+            .collect();
+        for v in due {
             self.rebuild_library(&v);
         }
     }
@@ -442,142 +478,146 @@ impl AudioApp {
         None
     }
 
+    /// One row as the Library draws it.
+    fn library_row(
+        &self,
+        it: &LibraryItem,
+        selected: bool,
+        reference: Option<&(patch_analysis::key::Key, f64)>,
+        sources: &[(&str, &str)],
+        home: &str,
+    ) -> LibItem {
+        // Only the figures a row shows: never a copy of the whole
+        // analysis (its waveform), per row, per rebuild.
+        let an = self.library_brief(&it.url);
+        let fits = brief_fits(an.as_ref(), reference);
+        let (state, why) = {
+            let ready = self.lib_ready.borrow();
+            let r = ready.get(&it.url);
+            // Streams and radio can't be analysed: no state at all.
+            let state = if it.url.contains("://") {
+                ""
+            } else {
+                state_name(r.map(|x| x.0))
+            };
+            let why = match (r.map(|x| x.0), &an) {
+                (Some(patch_library::Readiness::Failed), _) => format!(
+                    "couldn't read it: {}",
+                    patch_library::plain_error(
+                        &r.and_then(|x| x.1.clone()).unwrap_or_default()
+                    )
+                ),
+                (Some(patch_library::Readiness::Check), None) => {
+                    "analysed with doubts: check it before mixing".into()
+                }
+                (Some(patch_library::Readiness::Check), Some(a)) => {
+                    // Exactly why (the user, 2026-11-14): "check"
+                    // is a tempo under 50 % sure, a missing key or
+                    // downbeat, nothing vaguer.
+                    let mut w: Vec<String> = vec![];
+                    match a.bpm {
+                        None => w.push("no tempo found".into()),
+                        Some(_) if a.bpm_confidence < 0.5 => w.push(format!(
+                            "unsteady beat ({:.0} % sure)",
+                            a.bpm_confidence * 100.0
+                        )),
+                        _ => {}
+                    }
+                    if a.key.is_none() {
+                        w.push("no key found".into());
+                    }
+                    if a.downbeat.is_none() {
+                        w.push("no downbeat found".into());
+                    }
+                    if w.is_empty() {
+                        "analysed with doubts: check it before mixing".into()
+                    } else {
+                        format!("{}: check the grid, or set it by hand", w.join(", "))
+                    }
+                }
+                (Some(patch_library::Readiness::Soft), _) => {
+                    "BPM confirmed by the file · soft beat: it mixes short (cuts, echoes, short blends)".into()
+                }
+                // Ready, but a loose beat: say what that means for mixing.
+                (Some(patch_library::Readiness::Ready), Some(a)) => {
+                    a.grid.as_ref().map(|g| g.1.clone()).unwrap_or_default()
+                }
+                _ => String::new(),
+            };
+            (state, why)
+        };
+        let placed = crate::library_place::track_place(&it.url, sources, home);
+        LibItem {
+            year: if it.year > 0 { it.year.to_string().into() } else { "".into() },
+            year_re: if it.year_release > it.year && it.year > 0 {
+                it.year_release.to_string().into()
+            } else {
+                "".into()
+            },
+            favourite: self.lib_favourites.borrow().contains(&it.url),
+            genre: it.genre.as_str().into(),
+            place: placed.short.into(),
+            path_line: placed.path_line.into(),
+            // Only what the library holds: not streams or cliamp's files.
+            can_favourite: self.frozen || (!it.url.contains("://") && it.kind != "file"),
+            played: it.played.as_str().into(),
+            played_at: it.played_at.as_str().into(),
+            state: state.into(),
+            why: why.into(),
+            title: it.title.as_str().into(),
+            kind: it.kind.as_str().into(),
+            detail: it.detail.as_str().into(),
+            selected,
+            // "?" marks a tempo without a steady beat behind it.
+            bpm: an
+                .as_ref()
+                .and_then(|a| {
+                    a.bpm.map(|b| {
+                        format!("{b:.1}{}", if a.bpm_confidence < 0.5 { "?" } else { "" })
+                    })
+                })
+                .unwrap_or_default()
+                .into(),
+            key: an
+                .as_ref()
+                .and_then(|a| a.key)
+                .map(|k| k.camelot())
+                .unwrap_or_default()
+                .into(),
+            lufs: an
+                .as_ref()
+                .filter(|a| a.lufs > -70.0)
+                .map(|a| format!("{:.1} LUFS", a.lufs))
+                .unwrap_or_default()
+                .into(),
+            fits,
+            grid: an
+                .as_ref()
+                .and_then(|a| a.grid.as_ref())
+                .map(|g| g.0.clone())
+                .unwrap_or_default()
+                .into(),
+        }
+    }
+
     pub(super) fn rebuild_library(&self, view: &LibView) {
-        let visible = self.visible_library_for(view);
+        view.stale.set(false);
+        let scope = self.library_rows(view);
+        let visible = self.narrow(view, scope.clone());
         // A track taken out of the collection shown: the next one is highlighted.
         if !visible.is_empty() && view.cursor.get() >= visible.len() {
             view.cursor.set(visible.len() - 1);
         }
         let cur = view.cursor.get();
-        let reference = self.playing_reference();
-        let favourites = self.lib_favourites.borrow();
         let home = std::env::var("HOME").unwrap_or_default();
         let source_pairs = self.source_pairs();
         let source_refs: Vec<(&str, &str)> = source_pairs
             .iter()
             .map(|(name, path)| (name.as_str(), path.as_str()))
             .collect();
-        let rows: Vec<LibItem> = visible
-            .iter()
-            .enumerate()
-            .map(|(i, it)| {
-                // Only the figures a row shows: never a copy of the whole
-                // analysis (its waveform), per row, per rebuild.
-                let an = self.library_brief(&it.url);
-                let fits = brief_fits(an.as_ref(), reference.as_ref());
-                let (state, why) = {
-                    let ready = self.lib_ready.borrow();
-                    let r = ready.get(&it.url);
-                    // Streams and radio can't be analysed: no state at all.
-                    let state = if it.url.contains("://") {
-                        ""
-                    } else {
-                        state_name(r.map(|x| x.0))
-                    };
-                    let why = match (r.map(|x| x.0), &an) {
-                        (Some(patch_library::Readiness::Failed), _) => format!(
-                            "couldn't read it: {}",
-                            patch_library::plain_error(
-                                &r.and_then(|x| x.1.clone()).unwrap_or_default()
-                            )
-                        ),
-                        (Some(patch_library::Readiness::Check), None) => {
-                            "analysed with doubts: check it before mixing".into()
-                        }
-                        (Some(patch_library::Readiness::Check), Some(a)) => {
-                            // Exactly why (the user, 2026-11-14): "check"
-                            // is a tempo under 50 % sure, a missing key or
-                            // downbeat, nothing vaguer.
-                            let mut w: Vec<String> = vec![];
-                            match a.bpm {
-                                None => w.push("no tempo found".into()),
-                                Some(_) if a.bpm_confidence < 0.5 => w.push(format!(
-                                    "unsteady beat ({:.0} % sure)",
-                                    a.bpm_confidence * 100.0
-                                )),
-                                _ => {}
-                            }
-                            if a.key.is_none() {
-                                w.push("no key found".into());
-                            }
-                            if a.downbeat.is_none() {
-                                w.push("no downbeat found".into());
-                            }
-                            if w.is_empty() {
-                                "analysed with doubts: check it before mixing".into()
-                            } else {
-                                format!("{}: check the grid, or set it by hand", w.join(", "))
-                            }
-                        }
-                        (Some(patch_library::Readiness::Soft), _) => {
-                            "BPM confirmed by the file · soft beat: it mixes short (cuts, echoes, short blends)".into()
-                        }
-                        // Ready, but a loose beat: say what that means for mixing.
-                        (Some(patch_library::Readiness::Ready), Some(a)) => {
-                            a.grid.as_ref().map(|g| g.1.clone()).unwrap_or_default()
-                        }
-                        _ => String::new(),
-                    };
-                    (state, why)
-                };
-                let placed = crate::library_place::track_place(&it.url, &source_refs, &home);
-                LibItem {
-                    year: if it.year > 0 { it.year.to_string().into() } else { "".into() },
-                    year_re: if it.year_release > it.year && it.year > 0 {
-                        it.year_release.to_string().into()
-                    } else {
-                        "".into()
-                    },
-                    favourite: favourites.contains(&it.url),
-                    genre: it.genre.as_str().into(),
-                    place: placed.short.into(),
-                    path_line: placed.path_line.into(),
-                    // Only what the library holds: not streams or cliamp's files.
-                    can_favourite: self.frozen || (!it.url.contains("://") && it.kind != "file"),
-                    played: it.played.as_str().into(),
-                    played_at: it.played_at.as_str().into(),
-                    state: state.into(),
-                    why: why.into(),
-                    title: it.title.as_str().into(),
-                    kind: it.kind.as_str().into(),
-                    detail: it.detail.as_str().into(),
-                    selected: i == cur,
-                    // "?" marks a tempo without a steady beat behind it.
-                    bpm: an
-                        .as_ref()
-                        .and_then(|a| {
-                            a.bpm.map(|b| {
-                                format!("{b:.1}{}", if a.bpm_confidence < 0.5 { "?" } else { "" })
-                            })
-                        })
-                        .unwrap_or_default()
-                        .into(),
-                    key: an
-                        .as_ref()
-                        .and_then(|a| a.key)
-                        .map(|k| k.camelot())
-                        .unwrap_or_default()
-                        .into(),
-                    lufs: an
-                        .as_ref()
-                        .filter(|a| a.lufs > -70.0)
-                        .map(|a| format!("{:.1} LUFS", a.lufs))
-                        .unwrap_or_default()
-                        .into(),
-                    fits,
-                    grid: an
-                        .as_ref()
-                        .and_then(|a| a.grid.as_ref())
-                        .map(|g| g.0.clone())
-                        .unwrap_or_default()
-                        .into(),
-                }
-            })
-            .collect();
-        drop(favourites);
-        let count = rows.len();
-        *view.all.borrow_mut() = rows;
-        *view.urls.borrow_mut() = visible.iter().map(|r| r.url.clone()).collect();
+        let count = visible.len();
+        let at = visible.get(cur).cloned();
+        *view.rows.borrow_mut() = visible;
         if let Some(w) = view.window.upgrade() {
             w.global::<DjState>().set_lib_count(count as i32);
         }
@@ -587,7 +627,6 @@ impl AudioApp {
             d.set_lib_cursor(cur as i32);
             // How many tracks stand where, and how the smart filters would cut
             // this place (search, folder, collection), before they combine.
-            let scope = self.library_rows(view);
             let reference = self.playing_reference();
             let mut fits_n = 0i32;
             let mut fav_n = 0i32;
@@ -742,7 +781,7 @@ impl AudioApp {
             d.set_collection_viewed_place(viewed.map(|c| c.place.clone()).unwrap_or_default());
             // The highlighted track, and each collection ticked where it is in.
             drop(members);
-            self.push_cursor_facts(&d, visible.get(cur), &plain, &source_refs, &home);
+            self.push_cursor_facts(&d, at.as_deref(), &plain, &source_refs, &home);
             d.set_collection_viewed_count(viewed.map(|c| c.count).unwrap_or(0));
             d.set_collection_viewed_active(viewed.is_none_or(|c| c.active));
             d.set_collections_active(plain.iter().filter(|c| c.active).count() as i32);
@@ -757,21 +796,8 @@ impl AudioApp {
     /// the two rows' highlight, the rows shown and the cursor's own facts. A
     /// full `rebuild_library` re-derived every row and every filter count
     /// (16 000 tracks here) on each key repeat.
-    pub(super) fn move_library_cursor(&self, view: &LibView, from: usize) {
+    pub(super) fn move_library_cursor(&self, view: &LibView) {
         let cur = view.cursor.get();
-        {
-            let mut all = view.all.borrow_mut();
-            if all.len() != view.urls.borrow().len() {
-                drop(all);
-                return self.rebuild_library(view);
-            }
-            if let Some(row) = all.get_mut(from) {
-                row.selected = false;
-            }
-            if let Some(row) = all.get_mut(cur) {
-                row.selected = true;
-            }
-        }
         self.fill_library_slice(view);
         let Some(w) = view.window.upgrade() else {
             return;
@@ -789,7 +815,7 @@ impl AudioApp {
         let shown = d.get_collections();
         let plain: Vec<CollectionItem> = (0..shown.row_count()).filter_map(|i| shown.row_data(i)).collect();
         let at = self.cursor_item(view);
-        self.push_cursor_facts(&d, at.as_ref(), &plain, &source_refs, &home);
+        self.push_cursor_facts(&d, at.as_deref(), &plain, &source_refs, &home);
     }
 
     /// The highlighted track's title, place, path and last play, and each
@@ -1131,12 +1157,16 @@ impl AudioApp {
             state_name(self.lib_ready.borrow().get(&r.url).map(|x| x.0))
         };
         let favourite = self.lib_favourites.borrow().contains(&r.url);
-        let brief = self.library_brief(&r.url);
-        let straight = brief
-            .as_ref()
-            .and_then(|b| b.grid.as_ref())
-            .is_some_and(|g| g.0 == "straight");
-        let fits = brief_fits(brief.as_ref(), reference);
+        let facts = |b: Option<&Brief>| {
+            let straight = b.and_then(|b| b.grid.as_ref()).is_some_and(|g| g.0 == "straight");
+            (straight, brief_fits(b, reference))
+        };
+        // Read in place: 19,000 copies a pass otherwise.
+        let (straight, fits) = if self.frozen || self.analyses.borrow().contains_key(&r.url) {
+            facts(self.library_brief(&r.url).as_ref())
+        } else {
+            facts(self.library_briefs.borrow().get(&r.url))
+        };
         RowFacts {
             is_stream,
             state,

@@ -1,4 +1,6 @@
-"""Patch Streamer helper: saved secrets and a level meter.
+"""Patch Streamer helper: saved secrets, a level meter, and STREAM's look
+(the installed Omarchy themes, a theme's pictures, the theme Patch windows
+wear on STREAM).
 
 Runs only while the popup needs it; every mode is a short-lived process the
 widget starts and stops. User input never reaches a shell.
@@ -16,7 +18,7 @@ import sys
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "patch-streamer"
 SECRETS = STATE / "secrets.json"
 LEGACY_KEY = STATE / "rtmp-key"
-SECRET_FIELDS = ("rtmpKey", "srtPassphrase", "icecastPassword")
+SECRET_FIELDS = ("rtmpKey", "twitchKey", "srtPassphrase", "icecastPassword")
 MAX_SECRET = 1024
 
 
@@ -91,6 +93,94 @@ def meter(source):
         proc.kill()
 
 
+# ---- STREAM's look -----------------------------------------------------
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+STOCK_THEMES = Path(os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy") / "themes"
+OWN_THEMES = CONFIG / "omarchy/themes"
+STREAM_THEME = CONFIG / "omarchy-patch/stream-theme.toml"
+THEME_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+PICTURE = {".png", ".jpg", ".jpeg", ".webp"}
+MAX_PICTURES = 500
+
+
+def theme_names():
+    names = set()
+    for root in (OWN_THEMES, STOCK_THEMES):
+        try:
+            for d in root.iterdir():
+                if THEME_NAME.match(d.name) and (d / "colors.toml").is_file():
+                    names.add(d.name)
+        except OSError:
+            pass
+    return sorted(names)
+
+
+def current_theme():
+    try:
+        name = (Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")
+                / "omarchy/current/theme.name").read_text().strip()
+    except OSError:
+        return ""
+    return name if THEME_NAME.match(name) else ""
+
+
+def themes():
+    """The installed themes, the desktop's, and the one chosen for STREAM."""
+    chosen = ""
+    try:
+        m = re.search(r'^theme\s*=\s*"([^"]*)"', STREAM_THEME.read_text(), re.M)
+        chosen = m.group(1) if m and THEME_NAME.match(m.group(1)) else ""
+    except OSError:
+        pass
+    print(json.dumps({"themes": theme_names(), "desktop": current_theme(), "stream": chosen}))
+
+
+def theme_pictures(name):
+    if not THEME_NAME.match(name):
+        return []
+    dirs = [OWN_THEMES / name / "backgrounds", STOCK_THEMES / name / "backgrounds",
+            CONFIG / "omarchy/backgrounds" / name]
+    return [p for d in dirs for p in folder_pictures(d)]
+
+
+def folder_pictures(folder):
+    try:
+        found = sorted(p for p in Path(folder).iterdir()
+                       if p.suffix.lower() in PICTURE and p.is_file())
+    except OSError:
+        return []
+    return [str(p) for p in found[:MAX_PICTURES]]
+
+
+def pictures(kind, value):
+    """Pictures for STREAM's background: a theme's, a folder's, or one file."""
+    if kind == "theme":
+        out = theme_pictures(value or current_theme())
+    elif kind == "path":
+        path = Path(os.path.expanduser(value))
+        if path.is_dir():
+            out = folder_pictures(path)
+        elif path.is_file() and path.suffix.lower() in PICTURE:
+            out = [str(path)]
+        else:
+            out = []
+    else:
+        raise ValueError("pictures: theme <name>|path <file-or-folder>")
+    print(json.dumps(out))
+
+
+def stream_theme(name):
+    """Choose the theme Patch windows wear on STREAM ("" = the desktop's)."""
+    if name and name not in theme_names():
+        raise ValueError(f"no installed theme called {name}")
+    STREAM_THEME.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STREAM_THEME.with_name(STREAM_THEME.name + ".tmp")
+    tmp.write_text(f'theme = "{name}"\n' if name else "")
+    os.replace(tmp, STREAM_THEME)
+
+
 if __name__ == "__main__":
     try:
         mode, *rest = sys.argv[1:]
@@ -100,7 +190,14 @@ if __name__ == "__main__":
             secrets_save()
         elif mode == "meter" and len(rest) == 1:
             meter(rest[0])
+        elif mode == "themes":
+            themes()
+        elif mode == "pictures" and len(rest) == 2:
+            pictures(*rest)
+        elif mode == "stream-theme" and len(rest) == 1:
+            stream_theme(rest[0])
         else:
-            raise ValueError("usage: helper.py secrets-load|secrets-save|meter <source>")
+            raise ValueError("usage: helper.py secrets-load|secrets-save|meter <source>|themes"
+                             "|pictures theme|path <value>|stream-theme <name>")
     except (OSError, ValueError) as error:
         sys.exit(str(error))

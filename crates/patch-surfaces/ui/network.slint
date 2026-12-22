@@ -84,6 +84,7 @@ component Chip inherits Rectangle {
     width: t.preferred-width + 20px;
     background: on ? Theme.accent-soft : ta.has-hover ? Theme.hover : transparent;
     border-width: 1px;
+    border-radius: Theme.r-bp;
     border-color: on ? Theme.accent : Theme.border-strong;
     t := Text {
         text: root.text;
@@ -216,6 +217,7 @@ export component NetworkSurface inherits Rectangle {
                 if NetworkState.firewall == "blocked": Rectangle {
                     background: Theme.raised;
                     border-width: 1px;
+                    border-radius: Theme.r-bp;
                     border-color: Theme.warn;
                     height: fw.preferred-height;
                     fw := VerticalLayout {

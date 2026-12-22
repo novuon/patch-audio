@@ -215,6 +215,9 @@ pub struct Colors {
     pub line: Color,
     pub hold: Color,
     pub over: Color,
+    /// Blueprint: each band a thin flat stroke of `top` (the ink), a wide
+    /// gap between, as the reference drawing's analyser.
+    pub lines: bool,
 }
 
 fn px(c: Color) -> Rgba8Pixel {
@@ -302,12 +305,26 @@ pub fn render_rta(
     };
     let span = |i: usize| {
         let (a, b) = (i * w / n, (i + 1) * w / n);
+        if c.lines {
+            // A centred stroke, 40 % of the band, at least a pixel.
+            let s = ((b - a) * 2 / 5).max(1);
+            let a = a + (b - a - s) / 2;
+            return (a, a + s);
+        }
         // 1 px gap between bars once they are wide enough.
         (a, if b - a >= 4 { b - 1 } else { b })
     };
     for i in 0..n.min(bars.len()) {
         let (x0, x1) = span(i);
         let top = level_y(bars[i], h) as usize;
+        if c.lines {
+            for y in top..h {
+                for x in x0..x1 {
+                    p[y * w + x] = px(c.top);
+                }
+            }
+            continue;
+        }
         for y in top..h {
             // The accent at the top, so the level reads at the bar's edge,
             // into the quiet body and darker toward the floor.
@@ -802,7 +819,20 @@ impl Panel {
         }
         for w in wins {
             let th = w.global::<crate::ui::Theme>();
-            let colors = Colors {
+            // Blueprint: the bars in the ink, the curves in the accent.
+            let ink = th.get_ink();
+            let colors = if th.get_blueprint() { Colors {
+                bg: th.get_bg(),
+                grid: th.get_border().mix(&th.get_bg(), 0.5),
+                grid_strong: th.get_border(),
+                bar: ink.mix(&th.get_bg(), 0.55),
+                bar_hot: ink.mix(&th.get_bg(), 0.85),
+                top: ink,
+                line: th.get_accent(),
+                hold: th.get_accent(),
+                over: th.get_error(),
+                lines: true,
+            } } else { Colors {
                 bg: th.get_bg(),
                 // A quiet grid: the bars carry the picture.
                 grid: th.get_border().mix(&th.get_bg(), 0.5),
@@ -815,7 +845,8 @@ impl Panel {
                 line: th.get_text_bright(),
                 hold: th.get_accent(),
                 over: th.get_error(),
-            };
+                lines: false,
+            } };
             let scale = w.window().scale_factor();
             let a = w.global::<crate::ui::AnalyzerState>();
             let (rw, rh) = (
@@ -844,6 +875,8 @@ impl Panel {
                     self.slow_bars.get(),
                     colors.bg.as_argb_encoded(),
                     colors.hold.as_argb_encoded(),
+                    colors.top.as_argb_encoded(),
+                    colors.line.as_argb_encoded(),
                 )
                     .hash(&mut h);
                 h.finish()
@@ -995,6 +1028,7 @@ mod tests {
             line: g(250),
             hold: Color::from_rgb_u8(255, 140, 0),
             over: Color::from_rgb_u8(255, 0, 0),
+            lines: false,
         }
     }
 
@@ -1079,13 +1113,18 @@ mod tests {
     fn renders_fast() {
         let mut v = view(-20.0);
         v.scope = Sim::new().view().scope;
-        let t = std::time::Instant::now();
-        for _ in 0..20 {
-            std::hint::black_box(render_rta(1400, 500, &v, true, &colors()));
-            std::hint::black_box(render_scope(420, &v, 1.0, &colors()));
+        // Blueprint's strokes cost no more than the filled bands.
+        for lines in [false, true] {
+            let c = Colors { lines, ..colors() };
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(render_rta(1400, 500, &v, true, &c));
+                std::hint::black_box(render_scope(420, &v, 1.0, &c));
+            }
+            let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
+            eprintln!("{}: one frame {ms:.3} ms (lines {lines})", module_path!());
+            assert!(ms < 6.0, "one frame took {ms:.2} ms (lines {lines})");
         }
-        let ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
-        assert!(ms < 6.0, "one frame took {ms:.2} ms");
     }
 
     #[test]

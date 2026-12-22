@@ -313,7 +313,7 @@ Keep connection status in the page content, outside the shared navigation.
 
 The Mixer Unit page replaces the DJ deck Mix page at `/remote/mixer`. It
 presents the engine's live channel list, bounded per-channel gain and mute
-controls, and the Patch master output. `/remote/unit` is an alias. Remote
+controls, and a mute button for the fixed 0 dB Program mix. `/remote/unit` is an alias. Remote
 intents use channel identifiers returned by the engine status snapshot.
 
 Auto Mix's top countdown uses the scheduled start beat minus the outgoing deck's

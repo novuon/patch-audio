@@ -38,6 +38,7 @@ impl AudioApp {
     pub(super) fn poll_dj(&self) {
         self.mark("text rate: diag, perf, dj poll");
         self.poll_library();
+        self.refresh_libraries_seen();
         self.mark("poll: library status");
         let scan_done = self
             .library_scan

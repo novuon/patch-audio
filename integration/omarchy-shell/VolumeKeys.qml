@@ -97,14 +97,14 @@ Item {
         appid: "patch"
         name: "volume.up-" + modelData
         description: "Volume up " + modelData + "%"
-        onPressed: keys.step(modelData)
+        onPressed: if (keys.owns()) keys.step(modelData)
       }
 
       GlobalShortcut {
         appid: "patch"
         name: "volume.down-" + modelData
         description: "Volume down " + modelData + "%"
-        onPressed: keys.step(-modelData)
+        onPressed: if (keys.owns()) keys.step(-modelData)
       }
     }
   }
@@ -113,13 +113,29 @@ Item {
     appid: "patch"
     name: "volume.mute"
     description: "Mute"
-    onPressed: keys.toggleMute()
+    onPressed: if (keys.owns()) keys.toggleMute()
+  }
+
+  // The bar is built once per screen (a second monitor, a virtual STREAM
+  // output), so this widget can be loaded several times, and every copy gets
+  // every press: a 5% notch would move the volume 5% per screen. Only the
+  // copy whose token is in the marker steps. The newest copy writes it; when
+  // that one goes, its marker goes with it and a remaining copy claims it.
+  // Read at the press (a line in tmpfs): copies made at the same moment can
+  // miss each other's write, and a remembered answer made two of them step.
+  function owns() {
+    ready.reload()
+    ready.waitForJob()
+    return String(ready.text() || "").trim() === token
   }
 
   FileView {
     id: ready
     path: keys.marker
     printErrors: false
+    watchChanges: true
+    onFileChanged: reload()
+    onLoadFailed: keys.claim()
   }
 
   // Hyprland's request socket, what hyprctl writes to: one request per
@@ -154,8 +170,12 @@ Item {
   // new one's marker with it.
   readonly property string token: Date.now() + "-" + Math.floor(Math.random() * 1e9)
 
-  Component.onCompleted: {
+  function claim() {
     ready.setText(token + "\n")
+  }
+
+  Component.onCompleted: {
+    claim()
     bind()
   }
   Component.onDestruction: Quickshell.execDetached(["sh", "-c", '[ "$(cat "$1" 2>/dev/null)" = "$2" ] && rm -f "$1"', "sh", keys.marker, token])

@@ -1,0 +1,939 @@
+// The Router, in every style: the signal from its source to its output,
+// left to right.
+// Rust owns every number and rule (src/router_layout.rs, src/app/router.rs):
+// this file draws the cards, rows and cables it is given and hands clicks,
+// drags and keys back. Every colour is a Theme colour, so the Router follows
+// Patch Dark, Patch Light and any Omarchy theme, and its corners and edges
+// are the chosen style's (Classic square, Blueprint in ink).
+import { Theme, Host, Scroll, Slider, Button, Caption, Label } from "@patch-ui/patch-ui.slint";
+import { AudioState } from "state.slint";
+
+export struct RouterCard {
+    x: length, y: length, w: length, h: length,
+    id: string,
+    name: string,
+    detail: string,
+    signal: int,
+    selected: bool,
+    // On the selected unit's signal path.
+    lit: bool,
+    // Not connected to anything: one quiet line at the bottom.
+    idle: bool,
+    // Something is connected (a MIDI card has no level, but is in use).
+    used: bool,
+    muted: bool,
+    // Its output connector: there is one, something leaves it, it can be dragged.
+    port: bool,
+    fed: bool,
+    grab: bool,
+    meter: bool,
+    // While a cable is dragged: may take it, may not, is under the pointer.
+    can: bool,
+    off: bool,
+    hot: bool,
+}
+
+// A pair or channel of an output, or a MIDI port.
+export struct RouterRow {
+    x: length, y: length, w: length, h: length,
+    id: string,
+    label: string,
+    signal: int,
+    on: bool,
+    selected: bool,
+    // A MIDI port: 1 in (left edge), 2 out (right edge). An output's pair: 0.
+    side: int,
+    can: bool,
+    off: bool,
+    hot: bool,
+}
+
+export struct RouterCable {
+    // The box it is drawn in, then where it ends (its plug).
+    x: length, y: length, w: length, h: length,
+    end-x: length, end-y: length,
+    path: string,
+    signal: int,
+    strong: bool,
+    faint: bool,
+    muted: bool,
+    picked: bool,
+}
+
+export struct RouterHead { x: length, text: string }
+
+export struct RouterLink {
+    incoming: bool,
+    name: string,
+    note: string,
+    cut: bool,
+    signal: int,
+}
+
+// state: 0 not possible, 1 can connect, 2 connected, 3 connected and fixed.
+export struct RouterCell { state: int, signal: int, cursor: bool }
+export struct RouterLine { name: string, cells: [RouterCell] }
+export struct RouterTable { title: string, columns: [string], lines: [RouterLine] }
+
+export global RouterState {
+    in property <int> view; // 0 graph, 1 matrix, 2 MIDI
+    in property <bool> split;
+    in property <bool> can-split;
+    in property <bool> can-undo;
+    in property <[RouterCard]> cards;
+    in property <[RouterRow]> rows;
+    in property <[RouterCable]> cables;
+    in property <[RouterHead]> heads;
+    in property <length> head-w;
+    in property <length> content-h;
+    // 0 … 1 per card, beside the cards so that a level redraws one line.
+    in property <[float]> levels;
+    in property <[string]> legend;
+    in property <[int]> legend-signals;
+    in property <[RouterTable]> tables;
+    in property <int> midi-count;
+    in property <int> connections;
+    // What is chosen, in the theme's greys: the accent is its edge only.
+    out property <color> chosen: Theme.blueprint ? transparent : Theme.text.mix(Theme.bg, 0.14);
+
+    // The chosen cable's ×.
+    in property <bool> cut-shown;
+    in property <length> cut-x;
+    in property <length> cut-y;
+
+    in property <string> name;
+    in property <string> detail;
+    in property <[RouterLink]> links;
+    in property <[string]> choices;
+    in property <string> strip;
+    in property <float> gain;
+    in property <string> db;
+    in property <bool> muted;
+    in property <int> virtual-id;
+    in property <string> plugins;
+    // The chosen card, for scrolling it into view.
+    in property <length> sel-y;
+    in property <length> sel-h;
+
+    in property <string> message;
+    in property <bool> over-cable;
+
+    callback fit(length, length);
+    callback show(int);
+    callback toggle-split();
+    callback undo();
+    callback pick(string);
+    callback pick-row(string);
+    callback tap(length, length);
+    callback hover(length, length);
+    callback leave();
+    callback drag-start(string);
+    callback drag-move(length, length);
+    callback drag-end(length, length);
+    callback cut();
+    callback cut-link(int);
+    callback choose(int);
+    callback no-choice();
+    callback move(int, int);
+    callback press();
+    callback cell(int, int, int);
+
+    pure public function ink(signal: int) -> color {
+        return Theme.blueprint ? Theme.ink
+            : signal == 0 ? Theme.signal-dj
+            : signal == 1 ? Theme.signal-apps
+            : signal == 2 ? Theme.signal-voice
+            : signal == 4 ? Theme.signal-cue
+            : Theme.text-bright;
+    }
+}
+
+// One switch of a few views: the chosen one raised, no accent (the accent
+// belongs to the selection).
+component Segments inherits Rectangle {
+    in property <[string]> labels;
+    in property <int> current;
+    callback picked(int);
+    height: Theme.row-h + 2px;
+    horizontal-stretch: 0;
+    border-width: 1px;
+    border-color: Theme.blueprint ? Theme.ink : Theme.border-strong;
+    border-radius: Theme.blueprint ? self.height / 2 : Theme.r-control;
+    HorizontalLayout {
+        alignment: start;
+        padding: 2px;
+        for label[i] in root.labels: Rectangle {
+            width: t.preferred-width + 22px;
+            border-radius: Theme.blueprint ? self.height / 2 : Math.max(0px, Theme.r-control - 1px);
+            background: i == root.current ? Theme.text.mix(Theme.bg, 0.16) : ta.has-hover ? Theme.hover : transparent;
+            t := Text {
+                text: label;
+                color: i == root.current ? Theme.text-bright : Theme.text-dim;
+                font-family: Theme.font;
+                font-size: Theme.fs-small;
+                font-weight: i == root.current ? 700 : 500;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            ta := TouchArea { mouse-cursor: pointer; clicked => { root.picked(i); } }
+        }
+    }
+}
+
+component Line inherits Text {
+    font-family: Theme.font;
+    font-size: Theme.fs-small;
+    color: Theme.text-dim;
+    vertical-alignment: center;
+    overflow: elide;
+    wrap: no-wrap;
+}
+
+component Cut inherits Rectangle {
+    callback clicked();
+    width: 24px;
+    height: 24px;
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: ta.has-hover ? Theme.accent : Theme.border-strong;
+        background: ta.has-hover ? Theme.accent : Theme.bg;
+        // Drawn, not a glyph: centred in every font.
+        Path {
+            width: 8px;
+            height: 8px;
+            viewbox-width: 8;
+            viewbox-height: 8;
+            commands: "M 1 1 L 7 7 M 7 1 L 1 7";
+            stroke: ta.has-hover ? Theme.accent-ink : Theme.text;
+            stroke-width: 1.4px;
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    accessible-role: button;
+    accessible-label: "Disconnect";
+    accessible-action-default => { root.clicked(); }
+}
+
+component Cable inherits Path {
+    in property <RouterCable> c;
+    property <color> tint: c.picked ? Theme.accent : c.muted ? Theme.border-strong : RouterState.ink(c.signal);
+    // Slint fits a path inside its stroke: that much larger, it is drawn 1:1.
+    x: c.x - self.stroke-width / 2;
+    y: c.y - self.stroke-width / 2;
+    width: c.w + self.stroke-width;
+    height: c.h + self.stroke-width;
+    viewbox-x: c.x / 1px;
+    viewbox-y: c.y / 1px;
+    viewbox-width: c.w / 1px;
+    viewbox-height: c.h / 1px;
+    commands: c.path;
+    fill: transparent;
+    // Dimmed by mixing with the ground, not by opacity (a layer each).
+    stroke: c.faint ? root.tint.mix(Theme.bg, 0.5) : root.tint;
+    stroke-width: c.strong || c.picked ? 2px : 1.25px;
+}
+
+component Card inherits Rectangle {
+    in property <RouterCard> c;
+    in property <float> level;
+    callback clicked();
+    callback opened();
+    property <length> pad: root.width < 130px ? 8px : 12px;
+    x: c.x;
+    y: c.y;
+    width: c.w;
+    height: c.h;
+    border-radius: Theme.r-panel;
+    border-width: 1px;
+    border-color: c.hot || c.selected ? Theme.accent : c.can ? Theme.text-bright
+        : c.off ? Theme.border : c.lit || ta.has-hover ? (Theme.blueprint ? Theme.ink : Theme.text-faint)
+        : (c.idle && !c.used) || Theme.blueprint ? Theme.border : Theme.border-strong;
+    background: c.hot ? Theme.accent-soft : c.selected ? RouterState.chosen
+        : ta.has-hover ? Theme.hover : c.idle ? transparent : Theme.panel;
+    accessible-role: button;
+    accessible-label: c.name + (c.detail != "" ? ", " + c.detail : "");
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        double-clicked => { root.opened(); }
+    }
+    Text {
+        x: root.pad;
+        y: c.idle ? 0px : Theme.fs * 0.65;
+        width: root.width - 2 * root.pad;
+        height: c.idle ? Theme.fs * 2.5 : Theme.fs * 1.3;
+        text: c.name;
+        color: c.off ? Theme.text-faint.mix(Theme.bg, 0.6) : c.selected || c.lit ? Theme.text-bright : c.used ? Theme.text : Theme.text-faint;
+        font-family: Theme.font;
+        font-size: root.width < 130px ? Theme.fs-small : Theme.fs;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    if !c.idle: Text {
+        x: root.pad;
+        y: Theme.fs * 2.05;
+        width: root.width - 2 * root.pad;
+        height: Theme.fs * 1.15;
+        text: c.detail;
+        color: c.off ? Theme.text-faint.mix(Theme.bg, 0.5) : c.selected ? Theme.text-dim : Theme.text-faint;
+        font-family: Theme.font;
+        font-size: root.width < 130px ? Theme.fs-tiny : Theme.fs-small;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    if c.meter: Rectangle {
+        x: root.pad;
+        y: Theme.fs * 3.65;
+        width: root.width - 2 * root.pad;
+        height: 2px;
+        background: Theme.text.mix(Theme.bg, 0.12);
+        Rectangle {
+            x: 0px;
+            width: parent.width * clamp(root.level, 0, 1);
+            background: root.c.muted ? Theme.border-strong : Theme.level;
+        }
+    }
+}
+
+component PortRow inherits Rectangle {
+    in property <RouterRow> r;
+    callback clicked();
+    x: r.x + 1px;
+    y: r.y;
+    width: r.w - 2px;
+    height: r.h - 1px;
+    background: r.hot ? Theme.accent-soft : r.selected ? Theme.text.mix(Theme.bg, 0.14) : ta.has-hover ? Theme.hover : transparent;
+    Rectangle { y: 0px; height: 1px; background: Theme.border; }
+    Text {
+        x: r.side == 1 ? 14px : 12px;
+        width: root.width - 26px;
+        text: r.label;
+        color: r.off ? Theme.text-faint.mix(Theme.bg, 0.5) : r.hot || r.on || r.can || r.selected ? Theme.text-bright : Theme.text-faint;
+        font-family: Theme.font;
+        font-size: Theme.fs-small;
+        font-weight: r.on ? 600 : 400;
+        horizontal-alignment: r.side == 2 ? right : left;
+        vertical-alignment: center;
+        overflow: elide;
+        wrap: no-wrap;
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// Where a cable leaves: a ring, filled once something does. The grip is
+// wider than the mark. Coordinates go back in the canvas's own.
+component Connector inherits Rectangle {
+    in property <bool> on;
+    in property <bool> grab;
+    in property <color> tint;
+    callback started();
+    callback dragged(length, length);
+    callback ended(length, length);
+    callback clicked();
+    property <bool> moved;
+    width: 26px;
+    height: 26px;
+    Rectangle {
+        property <bool> live: root.grab && (ta.has-hover || ta.pressed);
+        width: self.live ? 14px : 9px;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: 1.5px;
+        border-color: self.live ? Theme.accent : root.tint;
+        background: root.on ? (self.live ? Theme.accent : root.tint) : Theme.bg;
+    }
+    ta := TouchArea {
+        enabled: root.grab;
+        mouse-cursor: crosshair;
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                root.moved = false;
+            } else if (root.moved && (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel)) {
+                root.moved = false;
+                root.ended(root.x + self.mouse-x, root.y + self.mouse-y);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                if (!root.moved && (abs(self.mouse-x - self.pressed-x) + abs(self.mouse-y - self.pressed-y)) > 4px) {
+                    root.moved = true;
+                    root.started();
+                }
+                if (root.moved) {
+                    root.dragged(root.x + self.mouse-x, root.y + self.mouse-y);
+                }
+            }
+        }
+        clicked => { root.clicked(); }
+    }
+}
+
+component Canvas inherits Scroll {
+    drag-scroll: false;
+    property <bool> dragging;
+    property <length> from-x;
+    property <length> from-y;
+    property <length> to-x;
+    property <length> to-y;
+    property <length> eye;
+    property <length> follow: RouterState.sel-y;
+    changed follow => { self.ensure-visible(max(0px, self.follow - 12px), RouterState.sel-h + 24px); }
+    function start(id: string, x: length, y: length) {
+        root.from-x = x;
+        root.from-y = y;
+        root.to-x = x;
+        root.to-y = y;
+        root.dragging = true;
+        RouterState.drag-start(id);
+    }
+    function go(x: length, y: length) {
+        root.to-x = x;
+        root.to-y = y;
+        RouterState.drag-move(x, y);
+        // At the edge the picture moves on, so that every card can be reached.
+        root.eye = y + page.absolute-position.y - root.absolute-position.y;
+        if (root.eye < 20px) { self.scroll-by(12px); }
+        if (root.eye > root.height - 20px) { self.scroll-by(-12px); }
+    }
+    function stop(x: length, y: length) {
+        root.dragging = false;
+        RouterState.drag-end(x, y);
+    }
+    page := Rectangle {
+        width: root.width;
+        height: max(RouterState.content-h, root.height);
+        bg := TouchArea {
+            mouse-cursor: RouterState.over-cable ? pointer : default;
+            clicked => { RouterState.tap(self.mouse-x, self.mouse-y); }
+            changed mouse-x => { if (self.has-hover) { RouterState.hover(self.mouse-x, self.mouse-y); } }
+            changed mouse-y => { if (self.has-hover) { RouterState.hover(self.mouse-x, self.mouse-y); } }
+            changed has-hover => { if (!self.has-hover) { RouterState.leave(); } }
+        }
+        for h in RouterState.heads: Caption {
+            x: h.x;
+            y: Theme.s4;
+            width: RouterState.head-w;
+            text: h.text;
+        }
+        for c in RouterState.cables: Cable { c: c; }
+        for c[i] in RouterState.cards: Card {
+            c: c;
+            level: c.meter ? RouterState.levels[i] : 0;
+            clicked => { RouterState.pick(c.id); }
+            opened => { RouterState.pick(c.id); Host.focus-surface("inspector"); }
+        }
+        for r in RouterState.rows: PortRow {
+            r: r;
+            clicked => { RouterState.pick-row(r.id); }
+        }
+        // Plugs: where each cable goes in.
+        for c in RouterState.cables: Rectangle {
+            x: c.end-x - 3.5px;
+            y: c.end-y - 3.5px;
+            width: 7px;
+            height: 7px;
+            border-radius: 3.5px;
+            property <color> tint: c.picked ? Theme.accent : c.muted ? Theme.border-strong : RouterState.ink(c.signal);
+            background: c.faint ? self.tint.mix(Theme.bg, 0.5) : self.tint;
+        }
+        for c in RouterState.cards: Connector {
+            visible: c.port;
+            x: c.x + c.w - 13px;
+            y: c.y + (c.idle ? Theme.fs * 1.25 : Theme.fs * 2.15) - 13px;
+            on: c.fed;
+            grab: c.port && c.grab;
+            tint: c.fed && !c.muted ? RouterState.ink(c.signal) : Theme.border-strong;
+            started => { root.start(c.id, self.x + 13px, self.y + 13px); }
+            dragged(x, y) => { root.go(x, y); }
+            ended(x, y) => { root.stop(x, y); }
+            clicked => { RouterState.pick(c.id); }
+        }
+        for r in RouterState.rows: Connector {
+            visible: r.side != 0;
+            x: (r.side == 2 ? r.x + r.w : r.x) - 13px;
+            y: r.y + r.h / 2 - 13px;
+            on: r.on;
+            grab: r.side != 0;
+            tint: r.on ? RouterState.ink(r.signal) : Theme.border-strong;
+            started => { root.start(r.id, self.x + 13px, self.y + 13px); }
+            dragged(x, y) => { root.go(x, y); }
+            ended(x, y) => { root.stop(x, y); }
+            clicked => { RouterState.pick-row(r.id); }
+        }
+        if RouterState.cut-shown && !root.dragging: Cut {
+            x: RouterState.cut-x - 12px;
+            y: RouterState.cut-y - 12px;
+            clicked => { RouterState.cut(); }
+        }
+        if root.dragging: Path {
+            property <float> bend: max(30, abs((root.to-x - root.from-x) / 1px) * 0.45);
+            x: -1px;
+            y: -1px;
+            width: parent.width + 2px;
+            height: parent.height + 2px;
+            viewbox-width: parent.width / 1px;
+            viewbox-height: parent.height / 1px;
+            commands: "M " + root.from-x / 1px + " " + root.from-y / 1px
+                + " C " + (root.from-x / 1px + self.bend) + " " + root.from-y / 1px
+                + " " + (root.to-x / 1px - self.bend) + " " + root.to-y / 1px
+                + " " + root.to-x / 1px + " " + root.to-y / 1px;
+            fill: transparent;
+            stroke: Theme.accent;
+            stroke-width: 2px;
+        }
+        if RouterState.cards.length == 0: Line {
+            y: 60px;
+            height: 24px;
+            width: parent.width;
+            horizontal-alignment: center;
+            text: RouterState.view == 2 ? "No MIDI devices. Connect one and it appears here." : "Nothing is playing through Patch.";
+        }
+    }
+}
+
+component Cell inherits Rectangle {
+    in property <RouterCell> c;
+    callback clicked();
+    property <color> tint: RouterState.ink(c.signal);
+    height: Theme.row-h + 10px;
+    min-width: 46px;
+    horizontal-stretch: 1;
+    Rectangle {
+        x: 2px;
+        y: 2px;
+        width: parent.width - 4px;
+        height: parent.height - 4px;
+        border-radius: Theme.r-control;
+        border-width: c.state == 0 && !c.cursor ? 0px : c.cursor ? 2px : 1px;
+        border-color: c.cursor ? Theme.accent : c.state == 2 ? root.tint : ta.has-hover && c.state == 1 ? Theme.text-faint : Theme.border;
+        background: c.state >= 2 ? (Theme.blueprint ? transparent : root.tint.mix(Theme.bg, c.state == 2 ? 0.2 : 0.1))
+            : ta.has-hover && c.state == 1 ? Theme.hover : transparent;
+        if c.state >= 2: Rectangle {
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            // Fixed: an open ring, nothing to change here.
+            border-width: c.state == 3 ? 2px : 0px;
+            border-color: root.tint;
+            background: c.state == 2 ? root.tint : transparent;
+        }
+        if c.state == 1: Line { text: "+"; horizontal-alignment: center; color: ta.has-hover ? Theme.text-bright : Theme.text-faint; }
+        if c.state == 0: Line { text: "·"; horizontal-alignment: center; color: Theme.border-strong; }
+    }
+    ta := TouchArea {
+        enabled: c.state != 0;
+        mouse-cursor: c.state == 3 ? default : pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Matrix inherits Scroll {
+    in property <bool> narrow;
+    for t[ti] in RouterState.tables: VerticalLayout {
+        padding-left: root.narrow ? 12px : 20px;
+        padding-right: root.narrow ? 14px : 22px;
+        padding-top: Theme.s4;
+        padding-bottom: Theme.s3;
+        property <length> name-w: Math.min(220px, root.width * 0.3);
+        // Never thinner than a readable head: the table then scrolls sideways.
+        property <length> cell-w: Math.max(54px, (root.width - (root.narrow ? 26px : 42px) - self.name-w) / Math.max(1, t.columns.length));
+        Caption { text: t.title; height: Theme.row-h; }
+        Flickable {
+            height: lines.preferred-height;
+            interactive: false;
+            content-width: name-w + cell-w * t.columns.length;
+            content-height: self.height;
+            lines := VerticalLayout {
+                width: parent.content-width;
+                alignment: start;
+                HorizontalLayout {
+                    height: Theme.fs-small * 2.9;
+                    alignment: start;
+                    Rectangle { width: name-w; }
+                    for n in t.columns: Text {
+                        width: cell-w;
+                        text: n;
+                        color: Theme.text-dim;
+                        font-family: Theme.font;
+                        font-size: Theme.fs-tiny;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
+                    }
+                }
+                for l[li] in t.lines: Rectangle {
+                    Rectangle { y: 0px; height: 1px; background: Theme.border; }
+                    HorizontalLayout {
+                        alignment: start;
+                        Line { width: name-w; text: l.name; color: Theme.text; font-size: Theme.fs-small; }
+                        for c[ci] in l.cells: Cell {
+                            width: cell-w;
+                            c: c;
+                            clicked => { RouterState.cell(ti, li, ci); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        padding-left: root.narrow ? 12px : 20px;
+        padding-bottom: Theme.s4;
+        Line { text: "●  connected     ○  fixed     +  can connect     ·  not possible"; font-size: Theme.fs-tiny; color: Theme.text-faint; }
+    }
+}
+
+// A short list over the Unit: pick with the mouse, or ↑↓ and enter.
+component Menu inherits Rectangle {
+    in property <string> title;
+    in property <[string]> items;
+    in-out property <int> cursor;
+    callback chosen(int);
+    property <length> item-h: Theme.row-h + 6px;
+    width: 280px;
+    height: Math.min(root.item-h * (items.length + 1) + 10px, 320px);
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    border-radius: Theme.r-panel;
+    // Clicks on the menu's own edge do not close it.
+    TouchArea { }
+    Caption { x: 12px; y: 4px; width: parent.width - 24px; height: root.item-h; text: root.title; }
+    list := Scroll {
+        x: 4px;
+        y: root.item-h + 4px;
+        width: parent.width - 8px;
+        height: parent.height - root.item-h - 8px;
+        for item[i] in root.items: Rectangle {
+            height: root.item-h;
+            border-radius: Theme.r-control;
+            background: i == root.cursor ? Theme.text.mix(Theme.bg, 0.14) : transparent;
+            Line { x: 8px; width: parent.width - 16px; text: item; color: i == root.cursor ? Theme.text-bright : Theme.text; }
+            TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => { if (self.has-hover) { root.cursor = i; } }
+                clicked => { root.chosen(i); }
+            }
+        }
+    }
+    changed cursor => { list.ensure-visible(self.item-h * self.cursor, self.item-h); }
+}
+
+component LinkRow inherits HorizontalLayout {
+    in property <RouterLink> l;
+    callback cut();
+    height: 26px;
+    spacing: Theme.s3;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: RouterState.ink(l.signal); }
+    }
+    Line { text: l.incoming ? "from" : "to"; width: Theme.fs-small * 2.8; color: Theme.text-faint; }
+    Line { text: l.name; color: Theme.text; horizontal-stretch: 1; min-width: 0px; }
+    Line { text: l.note; color: Theme.text-faint; font-size: Theme.fs-tiny; horizontal-stretch: 0; }
+    if l.cut: VerticalLayout { alignment: center; Cut { clicked => { root.cut(); } } }
+}
+
+component Level inherits VerticalLayout {
+    in property <bool> brief;
+    alignment: start;
+    spacing: Theme.s2;
+    if !root.brief: HorizontalLayout {
+        Caption { text: "LEVEL"; horizontal-stretch: 1; height: Theme.row-h; }
+        Line { text: RouterState.db; color: Theme.text; horizontal-stretch: 0; }
+    }
+    if root.brief && RouterState.strip == "master": Line { text: RouterState.db; color: Theme.text; }
+    if RouterState.strip != "master": Slider {
+        height: 20px;
+        value: RouterState.gain;
+        changed(v) => { AudioState.set-gain(RouterState.strip, v); }
+    }
+}
+
+component Inspector inherits Rectangle {
+    in property <bool> narrow;
+    in property <bool> brief;
+    callback connect();
+    background: Theme.panel;
+    property <length> pad: narrow ? 12px : 20px;
+    property <length> room: self.width - 2 * pad;
+    property <bool> audio: RouterState.view != 2;
+    Rectangle { y: 0px; height: 1px; background: Theme.border; }
+    // One line when the window is short.
+    if brief: HorizontalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        spacing: Theme.s3;
+        Line { text: RouterState.name; color: Theme.text-bright; font-weight: 700; horizontal-stretch: 0; max-width: root.width * 0.3; }
+        Line { text: RouterState.detail; horizontal-stretch: 1; min-width: 0px; }
+        if RouterState.strip != "" && !root.narrow: VerticalLayout { alignment: center; width: 110px; Level { brief: true; } }
+        if RouterState.strip != "": VerticalLayout { alignment: center; Button { text: RouterState.muted ? "Muted" : "Mute"; compact: true; lit: RouterState.muted; clicked => { AudioState.toggle-mute(RouterState.strip); } } }
+        VerticalLayout { alignment: center; Button { text: "Connect…"; compact: true; enabled: RouterState.choices.length > 0; clicked => { root.connect(); } } }
+    }
+    if !brief: VerticalLayout {
+        x: root.pad;
+        y: Theme.s3;
+        width: root.room * (root.narrow ? 0.42 : 0.26);
+        height: root.height - Theme.s4;
+        alignment: start;
+        spacing: Theme.s1;
+        Caption { text: "SELECTED"; height: Theme.row-h; }
+        Text {
+            text: RouterState.name;
+            color: Theme.text-bright;
+            font-family: Theme.font;
+            font-size: Theme.fs-heading;
+            font-weight: 700;
+            overflow: elide;
+            wrap: no-wrap;
+        }
+        Line { text: RouterState.detail; }
+        if RouterState.plugins != "" || RouterState.virtual-id > 0: HorizontalLayout {
+            padding-top: Theme.s3;
+            alignment: start;
+            if RouterState.plugins != "": Button { text: "Plugins…"; compact: true; clicked => { Host.focus-surface("plugins"); } }
+            if RouterState.virtual-id > 0: Button { text: "Remove device"; compact: true; clicked => { AudioState.destroy-virtual(RouterState.virtual-id); } }
+        }
+        if root.narrow && RouterState.strip != "": Rectangle { height: Theme.s2; }
+        if root.narrow && RouterState.strip != "": Level { brief: true; }
+        if root.narrow && RouterState.strip != "": HorizontalLayout {
+            alignment: start;
+            spacing: Theme.s3;
+            Button { text: RouterState.muted ? "Muted" : "Mute"; compact: true; lit: RouterState.muted; clicked => { AudioState.toggle-mute(RouterState.strip); } }
+            Line { text: RouterState.db; }
+        }
+    }
+    if !brief: Rectangle {
+        x: root.pad + root.room * (root.narrow ? 0.47 : 0.30);
+        y: Theme.s3;
+        width: root.room * (root.narrow ? 0.53 : 0.40);
+        height: root.height - Theme.s4;
+        Caption { x: 0px; y: 0px; width: parent.width - 100px; height: Theme.row-h; text: "CONNECTIONS"; }
+        if RouterState.choices.length > 0: HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: Theme.row-h - 4px;
+            alignment: end;
+            Button { text: "Connect…"; compact: true; clicked => { root.connect(); } }
+        }
+        Scroll {
+            y: Theme.row-h + 2px;
+            width: parent.width;
+            height: parent.height - Theme.row-h - 2px;
+            for l[i] in RouterState.links: LinkRow { l: l; cut => { RouterState.cut-link(i); } }
+            if RouterState.links.length == 0: Line { height: 26px; text: "Not connected"; color: Theme.text-faint; }
+        }
+    }
+    if !brief && !narrow && RouterState.strip != "": VerticalLayout {
+        x: root.pad + root.room * 0.76;
+        y: Theme.s3;
+        width: root.room * 0.24;
+        height: root.height - Theme.s4;
+        alignment: start;
+        spacing: Theme.s2;
+        Level { }
+        HorizontalLayout {
+            alignment: start;
+            Button { text: RouterState.muted ? "Muted" : "Mute"; compact: true; lit: RouterState.muted; clicked => { AudioState.toggle-mute(RouterState.strip); } }
+        }
+    }
+}
+
+export component RouterSurface inherits Rectangle {
+    property <bool> narrow: self.width < 640px;
+    property <bool> brief: self.height < (self.narrow ? 480px : 380px);
+    property <length> bar-h: Theme.row-h + 2px + 2 * Theme.s3;
+    property <length> foot-h: Theme.row-h + 2px;
+    property <length> panel-h: self.brief ? Theme.row-h + 14px : self.narrow ? Theme.fs * 10.2 : Theme.fs * 9.2;
+    property <length> body-h: self.height - self.bar-h - self.foot-h - self.panel-h;
+    // 0 none, 1 connect to…, 2 virtual devices.
+    property <int> menu;
+    property <int> cursor;
+    property <int> devices: AudioState.virtual-devices.length;
+
+    function fit() { RouterState.fit(self.width, self.body-h); }
+    init => { keys.focus(); fit(); }
+    changed width => { fit(); }
+    changed body-h => { fit(); }
+    property <length> base: Theme.fs;
+    changed base => { fit(); }
+
+    function open-connect() {
+        root.cursor = 0;
+        if (RouterState.choices.length > 0) { root.menu = 1; } else { RouterState.no-choice(); }
+    }
+    function take(i: int) {
+        if (root.menu == 1) {
+            RouterState.choose(i);
+        } else if (i == 0) {
+            AudioState.create-virtual("sink");
+        } else if (i == 1) {
+            AudioState.create-virtual("source");
+        }
+        root.menu = 0;
+        keys.focus();
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (root.menu != 0) {
+                if (e.text == Key.Escape) { root.menu = 0; return accept; }
+                if (e.text == Key.UpArrow || e.text == "k") { root.cursor = Math.max(0, root.cursor - 1); return accept; }
+                if (e.text == Key.DownArrow || e.text == "j") { root.cursor = Math.min((root.menu == 1 ? RouterState.choices.length : 2) - 1, root.cursor + 1); return accept; }
+                if (e.text == Key.Return) { root.take(root.cursor); return accept; }
+                return accept;
+            }
+            if (e.text == "1") { RouterState.show(0); return accept; }
+            if (e.text == "2") { RouterState.show(1); return accept; }
+            if (e.text == "3") { RouterState.show(2); return accept; }
+            if (e.text == "m") { RouterState.show(RouterState.view == 2 ? 0 : 2); return accept; }
+            if (e.text == "s") { RouterState.toggle-split(); return accept; }
+            if (e.text == "c") { root.open-connect(); return accept; }
+            if (e.text == "u") { RouterState.undo(); return accept; }
+            if (e.text == Key.Delete || e.text == Key.Backspace) { RouterState.cut(); return accept; }
+            if (e.text == Key.UpArrow || e.text == "k") { RouterState.move(0, -1); return accept; }
+            if (e.text == Key.DownArrow || e.text == "j") { RouterState.move(0, 1); return accept; }
+            if (e.text == Key.LeftArrow || e.text == "h") { RouterState.move(-1, 0); return accept; }
+            if (e.text == Key.RightArrow || e.text == "l") { RouterState.move(1, 0); return accept; }
+            if (e.text == Key.Return) {
+                if (RouterState.view == 1) { RouterState.press(); } else if (RouterState.view == 0) { Host.focus-surface("inspector"); }
+                return accept;
+            }
+            if (e.text == " ") {
+                if (RouterState.view == 1) { RouterState.press(); } else if (RouterState.strip != "") { AudioState.toggle-mute(RouterState.strip); }
+                return accept;
+            }
+            if (e.text == "r") { if (RouterState.view != 2) { AudioState.toggle-through-patch(AudioState.selected); } return accept; }
+            return reject;
+        }
+
+        // Toolbar.
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: root.bar-h;
+            HorizontalLayout {
+                padding: Theme.s3;
+                padding-left: root.narrow ? 12px : 20px;
+                padding-right: root.narrow ? 12px : 20px;
+                spacing: Theme.s3;
+                Segments {
+                    labels: ["Graph", "Matrix", RouterState.midi-count > 0 && !root.narrow ? "MIDI " + RouterState.midi-count : "MIDI"];
+                    current: RouterState.view;
+                    picked(i) => { RouterState.show(i); keys.focus(); }
+                }
+                if RouterState.can-split && RouterState.view != 2: Segments {
+                    labels: root.narrow ? ["L+R", "L/R"] : ["Stereo", "L / R"];
+                    current: RouterState.split ? 1 : 0;
+                    picked(i) => { if (i != self.current) { RouterState.toggle-split(); } keys.focus(); }
+                }
+                Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                if RouterState.view != 2: Button {
+                    text: root.narrow ? "+" : "+ Virtual device";
+                    clicked => { root.cursor = 0; root.menu = root.menu == 2 ? 0 : 2; keys.focus(); }
+                }
+                Button { text: "Undo"; enabled: RouterState.can-undo; clicked => { RouterState.undo(); keys.focus(); } }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+        }
+
+        if RouterState.view != 1: Canvas { x: 0px; y: root.bar-h; width: root.width; height: root.body-h; }
+        if RouterState.view == 1: Matrix { x: 0px; y: root.bar-h; width: root.width; height: root.body-h; narrow: root.narrow; }
+
+        Inspector {
+            x: 0px;
+            y: root.bar-h + root.body-h;
+            width: root.width;
+            height: root.panel-h;
+            narrow: root.narrow;
+            brief: root.brief;
+            connect => { root.open-connect(); keys.focus(); }
+        }
+
+        // What happened, what a drag would do, and what the colours mean.
+        Rectangle {
+            x: 0px;
+            y: root.height - root.foot-h;
+            width: root.width;
+            height: root.foot-h;
+            background: Theme.bg-deep;
+            Rectangle { y: 0px; height: 1px; background: Theme.border; }
+            HorizontalLayout {
+                padding-left: root.narrow ? 12px : 20px;
+                padding-right: root.narrow ? 12px : 20px;
+                spacing: Theme.s4;
+                Line {
+                    text: RouterState.message;
+                    color: Theme.text-dim;
+                    font-size: Theme.fs-small;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+                if root.width >= 820px && !Theme.blueprint && RouterState.view != 2: HorizontalLayout {
+                    spacing: Theme.s4;
+                    horizontal-stretch: 0;
+                    for name[i] in RouterState.legend: HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout { alignment: center; Rectangle { width: 14px; height: 2px; background: RouterState.ink(RouterState.legend-signals[i]); } }
+                        Line { text: name; font-size: Theme.fs-tiny; }
+                    }
+                }
+            }
+        }
+
+        // Menus, over everything.
+        if root.menu != 0: TouchArea { clicked => { root.menu = 0; } }
+        if root.menu == 1: Menu {
+            x: clamp(root.narrow ? root.width - self.width - 12px : root.width * 0.3, 12px, root.width - self.width - 12px);
+            y: Math.max(4px, root.bar-h + root.body-h - self.height - 4px);
+            title: "CONNECT " + RouterState.name + " TO";
+            items: RouterState.choices;
+            cursor <=> root.cursor;
+            chosen(i) => { root.take(i); }
+        }
+        if root.menu == 2: Menu {
+            x: root.width - self.width - 12px;
+            y: root.bar-h + 2px;
+            title: "ADD A VIRTUAL DEVICE";
+            items: ["Output that other apps can play to", "Input that other apps can record"];
+            cursor <=> root.cursor;
+            chosen(i) => { root.take(i); }
+        }
+        // The virtual devices Patch made, to take off again.
+        if root.menu == 2 && root.devices > 0: Rectangle {
+            x: root.width - self.width - 12px;
+            y: root.bar-h + 2px + (Theme.row-h + 6px) * 3 + 10px + 4px;
+            width: 280px;
+            height: (Theme.row-h + 6px) * Math.min(6, root.devices) + 8px;
+            background: Theme.panel;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            border-radius: Theme.r-panel;
+            TouchArea { }
+            Scroll {
+                x: 4px;
+                y: 4px;
+                width: parent.width - 8px;
+                height: parent.height - 8px;
+                for v in AudioState.virtual-devices: HorizontalLayout {
+                    height: Theme.row-h + 6px;
+                    padding-left: 8px;
+                    Line { text: v.label; color: Theme.text; horizontal-stretch: 1; min-width: 0px; }
+                    Line { text: v.is-source ? "input" : "output"; font-size: Theme.fs-tiny; }
+                    VerticalLayout { alignment: center; Cut { clicked => { AudioState.destroy-virtual(v.id); } } }
+                }
+            }
+        }
+    }
+}
